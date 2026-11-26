@@ -1,0 +1,10 @@
+# ===== 本地 / agent 目录（用户规则 #4）=====
+# .orca 为本地工作流件，不入 git
+.orca/
+
+# .codegraph 索引：每树本地各自生成
+.codegraph/
+
+# ===== OS / 编辑器 =====
+.DS_Store
+Thumbs.db
