@@ -19,9 +19,19 @@ SETTINGS_FILE = DATA_DIR / "settings.json"
 APP_NAME = "极简 Agent"
 APP_VERSION = "0.1.0"
 
-DEFAULT_BASE_URL = "https://api.deepseek.com/v1"
-DEFAULT_MODEL = "deepseek-chat"
-MODEL_PRESETS = ["deepseek-chat", "deepseek-reasoner", "DeepSeek-V4.1-Flash-1017"]
+DEFAULT_BASE_URL = "https://ark.cn-beijing.volces.com/api/plan/v3"
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash"
+MODEL_PRESETS = [
+    "Doubao-Seed-2.1-pro",
+    "Doubao-Seed-2.1-lite",
+    "Doubao-Seed-2.0-mini",
+    "Doubao-Seed-Evolving",
+    "GLM-5.4",
+    "Kimi-K3.1-Pro",
+    "Kimi-K2.8-Preview",
+    "DeepSeek-V4.1-Flash",
+    "DeepSeek-V4.1-Flash-Economy",
+]
 
 
 @dataclass
@@ -32,6 +42,7 @@ class Settings:
     base_url: str = DEFAULT_BASE_URL
     api_key: str = ""
     model: str = DEFAULT_MODEL
+    models: list[str] = field(default_factory=list)
 
     # prompt 组装
     system_prompt: str = "你是一个极简、可靠的智能助手。回答直接、准确，必要时才展开细节。"
@@ -70,6 +81,13 @@ class Settings:
         self.composer_width_percent = min(100, max(40, int(self.composer_width_percent)))
         self.instruction_files = [str(name) for name in self.instruction_files]
         self.skill_files = [str(name) for name in self.skill_files]
+        if not isinstance(self.models, list):
+            self.models = []
+        self.models = list(
+            dict.fromkeys(
+                str(name).strip() for name in self.models if str(name).strip()
+            )
+        )
 
 
 def ensure_data_dirs() -> None:

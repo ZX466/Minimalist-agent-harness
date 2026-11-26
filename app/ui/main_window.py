@@ -129,6 +129,8 @@ class MainWindow(QMainWindow):
             central,
         )
         self.settings_panel.widths_changed.connect(self._apply_layout_widths)
+        self.settings_panel.model_changed.connect(self._on_settings_model_changed)
+        self.settings_panel.models_changed.connect(self._on_models_changed)
         root.addWidget(self.settings_panel)
 
         self.sidebar.setVisible(self.settings.sidebar_visible)
@@ -167,7 +169,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 布局
     def settings_model_choices(self) -> list[str]:
-        models = list(MODEL_PRESETS)
+        models = list(dict.fromkeys([*MODEL_PRESETS, *self.settings.models]))
         if self.settings.model and self.settings.model not in models:
             models.insert(0, self.settings.model)
         return models
@@ -395,7 +397,15 @@ class MainWindow(QMainWindow):
 
     def _on_model_changed(self, model: str) -> None:
         self.settings.model = model
+        self.settings_panel.set_model(model)
         save_settings(self.settings)
+
+    def _on_settings_model_changed(self, model: str) -> None:
+        self.settings.model = model
+        self.composer.set_model(model)
+
+    def _on_models_changed(self, models: list[str]) -> None:
+        self.composer.set_models(models)
 
     # ------------------------------------------------------------------ 关闭
     def closeEvent(self, event: QCloseEvent) -> None:
@@ -411,6 +421,7 @@ class MainWindow(QMainWindow):
         ]
         self.settings.sidebar_visible = self.sidebar.isVisible()
         self.settings.settings_visible = self.settings_panel.isVisible()
+        self.settings_panel.shutdown()
         self.settings_panel.flush()
         try:
             save_settings(self.settings)

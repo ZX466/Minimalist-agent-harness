@@ -131,3 +131,11 @@ class Composer(QWidget):
         self.model_combo.blockSignals(True)
         self.model_combo.setCurrentText(model)
         self.model_combo.blockSignals(False)
+
+    def set_models(self, models: list[str]) -> None:
+        current = self.model_combo.currentText()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(models)
+        self.model_combo.setCurrentText(current)
+        self.model_combo.blockSignals(False)

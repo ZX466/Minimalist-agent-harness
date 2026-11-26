@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -14,6 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QTextEdit,
@@ -21,7 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..config import Settings, load_mcp_servers, save_settings
+from ..config import MODEL_PRESETS, Settings, load_mcp_servers, save_settings
+from ..worker import ModelCheckWorker, ModelsWorker
 
 
 def format_size(size: int) -> str:
@@ -32,9 +36,17 @@ def format_size(size: int) -> str:
     return f"{size / (1024 * 1024):.1f} MB"
 
 
+def soft_wrap(text: str, limit: int = 240) -> str:
+    """截断超长文本，并在无空格长串中插入零宽空格，避免 QLabel 撑宽面板。"""
+    clipped = text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+    return re.sub(r"(\S{20})(?=\S)", "\\1\u200b", clipped)
+
+
 class SettingsPanel(QWidget):
     settings_applied = Signal()
     widths_changed = Signal()
+    model_changed = Signal(str)
+    models_changed = Signal(list)
 
     def __init__(
         self,
@@ -49,6 +61,8 @@ class SettingsPanel(QWidget):
         self.settings = settings
         self.instruction_checks: dict[str, QCheckBox] = {}
         self.skill_checks: dict[str, QCheckBox] = {}
+        self._models_worker: ModelsWorker | None = None
+        self._check_worker: ModelCheckWorker | None = None
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -141,7 +155,7 @@ class SettingsPanel(QWidget):
     def _build_api(self, layout: QVBoxLayout) -> None:
         box = self._section(layout, "接口")
         self.base_url_input = QLineEdit(self.settings.base_url)
-        self.base_url_input.setPlaceholderText("https://api.deepseek.com/v1")
+        self.base_url_input.setPlaceholderText("https://ark.cn-beijing.volces.com/api/plan/v3")
         self.base_url_input.textChanged.connect(self._on_base_url_changed)
         box.addWidget(self.base_url_input)
 
@@ -151,7 +165,35 @@ class SettingsPanel(QWidget):
         self.api_key_input.textChanged.connect(self._on_api_key_changed)
         box.addWidget(self.api_key_input)
 
-        box.addWidget(self._muted("OpenAI 兼容接口；模型名在输入框下方切换。"))
+        box.addWidget(self._muted("OpenAI 兼容接口；可用上方的地址与 Key 拉取模型。"))
+
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.model_combo.setMinimumContentsLength(10)
+        self.model_combo.addItems(self._model_choices())
+        self.model_combo.setCurrentText(self.settings.model)
+        self.model_combo.currentTextChanged.connect(self._on_model_changed)
+        box.addWidget(self.model_combo)
+
+        button_row = QHBoxLayout()
+        button_row.setSpacing(6)
+        self.fetch_models_button = QPushButton("拉取模型")
+        self.fetch_models_button.setObjectName("GhostButton")
+        self.fetch_models_button.clicked.connect(self.fetch_models)
+        button_row.addWidget(self.fetch_models_button, 1)
+
+        self.check_model_button = QPushButton("检测模型")
+        self.check_model_button.setObjectName("GhostButton")
+        self.check_model_button.clicked.connect(self.check_model)
+        button_row.addWidget(self.check_model_button, 1)
+        box.addLayout(button_row)
+
+        self.models_status = self._muted("选择或输入模型名，可先拉取再检测。")
+        policy = self.models_status.sizePolicy()
+        policy.setHorizontalPolicy(QSizePolicy.Ignored)
+        self.models_status.setSizePolicy(policy)
+        box.addWidget(self.models_status)
 
     def _build_prompt(self, layout: QVBoxLayout) -> None:
         box = self._section(layout, "系统提示词")
@@ -182,11 +224,22 @@ class SettingsPanel(QWidget):
             box.addWidget(self._muted(empty_hint))
             return
         for name, size in files:
-            check = QCheckBox(f"{name}    {format_size(size)}")
+            row = QWidget()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(0, 0, 0, 0)
+            row_layout.setSpacing(8)
+            display = self.fontMetrics().elidedText(name, Qt.ElideMiddle, 150)
+            check = QCheckBox(display, row)
+            check.setToolTip(name)
             check.setChecked(name in enabled)
             check.toggled.connect(lambda checked, n=name: handler(n, checked))
             checks[name] = check
-            box.addWidget(check)
+            row_layout.addWidget(check, 1)
+            size_label = QLabel(format_size(size), row)
+            size_label.setObjectName("Muted")
+            size_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row_layout.addWidget(size_label)
+            box.addWidget(row)
 
     def _build_mcp(self, layout: QVBoxLayout) -> None:
         box = self._section(layout, "MCP 服务器")
@@ -298,6 +351,111 @@ class SettingsPanel(QWidget):
         self.settings.api_key = text
         self.schedule_save()
 
+    def _model_choices(self) -> list[str]:
+        return list(dict.fromkeys([*MODEL_PRESETS, *self.settings.models]))
+
+    def set_model(self, model: str) -> None:
+        if self.model_combo.currentText() == model:
+            return
+        self.model_combo.blockSignals(True)
+        self.model_combo.setCurrentText(model)
+        self.model_combo.blockSignals(False)
+
+    def _on_model_changed(self, text: str) -> None:
+        model = text.strip()
+        if not model:
+            return
+        self.settings.model = model
+        self.model_changed.emit(model)
+        self.schedule_save()
+
+    def fetch_models(self) -> None:
+        if self._models_worker is not None:
+            return
+        base_url = self.base_url_input.text().strip()
+        if not base_url:
+            self._set_status("请先填写 API 地址", error=True)
+            return
+        worker = ModelsWorker(
+            base_url,
+            self.api_key_input.text().strip(),
+            parent=self,
+        )
+        worker.loaded.connect(self._on_models_loaded)
+        worker.failed.connect(self._on_models_failed)
+        worker.finished.connect(self._on_network_worker_finished)
+        self._models_worker = worker
+        self.fetch_models_button.setEnabled(False)
+        self.fetch_models_button.setText("拉取中…")
+        self._set_status("正在拉取模型列表…")
+        worker.start()
+
+    def _on_models_loaded(self, models: list[str]) -> None:
+        fetched = [str(name).strip() for name in models if str(name).strip()]
+        self.settings.models = list(dict.fromkeys([*self.settings.models, *fetched]))
+        choices = self._model_choices()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(choices)
+        self.model_combo.setCurrentText(self.settings.model)
+        self.model_combo.blockSignals(False)
+        self.models_changed.emit(choices)
+        self._set_status(f"已获取 {len(fetched)} 个模型，可在输入框中选择。")
+        self.schedule_save()
+
+    def _on_models_failed(self, message: str) -> None:
+        self._set_status(f"拉取失败：{message}", error=True)
+
+    def check_model(self) -> None:
+        if self._check_worker is not None:
+            return
+        base_url = self.base_url_input.text().strip()
+        model = self.model_combo.currentText().strip()
+        if not base_url:
+            self._set_status("请先填写 API 地址", error=True)
+            return
+        if not model:
+            self._set_status("请先选择或填写模型名", error=True)
+            return
+        worker = ModelCheckWorker(
+            base_url,
+            self.api_key_input.text().strip(),
+            model,
+            parent=self,
+        )
+        worker.ok.connect(self._on_check_ok)
+        worker.failed.connect(self._on_check_failed)
+        worker.finished.connect(self._on_network_worker_finished)
+        self._check_worker = worker
+        self.check_model_button.setEnabled(False)
+        self.check_model_button.setText("检测中…")
+        self._set_status(f"正在检测 {model} …")
+        worker.start()
+
+    def _on_check_ok(self, message: str) -> None:
+        self._set_status(message)
+
+    def _on_check_failed(self, message: str) -> None:
+        self._set_status(f"检测失败：{message}", error=True)
+
+    def _on_network_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is self._models_worker:
+            self._models_worker = None
+            self.fetch_models_button.setEnabled(True)
+            self.fetch_models_button.setText("拉取模型")
+        if worker is self._check_worker:
+            self._check_worker = None
+            self.check_model_button.setEnabled(True)
+            self.check_model_button.setText("检测模型")
+        if worker is not None:
+            worker.deleteLater()
+
+    def _set_status(self, text: str, *, error: bool = False) -> None:
+        self.models_status.setText(soft_wrap(text))
+        self.models_status.setToolTip(text)
+        self.models_status.setStyleSheet("color: #b42318;" if error else "color: #5b6472;")
+
     def _on_system_prompt_changed(self) -> None:
         self.settings.system_prompt = self.system_prompt_edit.toPlainText()
         self.schedule_save()
@@ -396,3 +554,16 @@ class SettingsPanel(QWidget):
     def flush(self) -> None:
         self._save_timer.stop()
         self._save()
+
+    def shutdown(self) -> None:
+        """关闭窗口前停止网络线程，避免 QThread 在运行中被销毁。"""
+        self._save_timer.stop()
+        for worker in (self._models_worker, self._check_worker):
+            if worker is None or not worker.isRunning():
+                continue
+            worker.wait(1500)
+            if worker.isRunning():
+                worker.terminate()
+                worker.wait(500)
+        self._models_worker = None
+        self._check_worker = None
