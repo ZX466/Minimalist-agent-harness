@@ -1,0 +1,135 @@
+"""QThread 流式请求 worker，通过信号把增量送回 UI 线程。"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import httpx
+from PySide6.QtCore import QThread, Signal
+
+from .llm import ChatError, OpenAICompatibleClient, fetch_models
+
+
+class StreamWorker(QThread):
+    delta = Signal(str)
+    reasoning = Signal(str)
+    completed = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        client: OpenAICompatibleClient,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._client = client
+        self._messages = messages
+        self._temperature = temperature
+        self._max_tokens = max_tokens
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def run(self) -> None:
+        try:
+            text = self._client.stream_chat(
+                self._messages,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+                cancel=self._cancel,
+                on_delta=self.delta.emit,
+                on_reasoning=self.reasoning.emit,
+            )
+        except ChatError as exc:
+            if self._cancel.is_set():
+                self.completed.emit("")
+            else:
+                self.failed.emit(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 兜底避免线程静默崩溃
+            if self._cancel.is_set():
+                self.completed.emit("")
+            else:
+                self.failed.emit(f"请求异常：{exc}")
+            return
+        self.completed.emit(text)
+
+
+class ModelsWorker(QThread):
+    """拉取模型列表。"""
+
+    loaded = Signal(list)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout: float = 20.0,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._base_url = base_url
+        self._api_key = api_key
+        self._timeout = timeout
+
+    def run(self) -> None:
+        try:
+            self.loaded.emit(fetch_models(self._base_url, self._api_key, timeout=self._timeout))
+        except ChatError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001 - 兜底避免线程静默崩溃
+            self.failed.emit(f"拉取模型失败：{exc}")
+
+
+class ModelCheckWorker(QThread):
+    """用最小请求验证模型是否可用。"""
+
+    ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str,
+        model: str,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._client = OpenAICompatibleClient(
+            base_url,
+            api_key,
+            model,
+            timeout=httpx.Timeout(connect=10.0, read=30.0, write=10.0, pool=10.0),
+            transport=transport,
+        )
+
+    def run(self) -> None:
+        started = time.perf_counter()
+        try:
+            self._client.stream_chat(
+                [{"role": "user", "content": "ping"}],
+                temperature=0.0,
+                max_tokens=1,
+            )
+        except ChatError as exc:
+            self.failed.emit(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001 - 兜底避免线程静默崩溃
+            self.failed.emit(f"检测异常：{exc}")
+            return
+        elapsed = int((time.perf_counter() - started) * 1000)
+        self.ok.emit(f"模型可用（{elapsed} ms）")
