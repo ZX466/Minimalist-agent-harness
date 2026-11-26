@@ -14,6 +14,7 @@ from threading import Event
 from time import monotonic, sleep
 
 import pytest
+from app.mcp_client import MCPError, MCPManager, ToolResult, _tool_name, _tool_result
 from mcp.types import (
     CallToolResult,
     EmbeddedResource,
@@ -25,7 +26,6 @@ from mcp.types import (
 
 from app import mcp_client
 from app.config import load_mcp_servers
-from app.mcp_client import MCPError, MCPManager, ToolResult, _tool_name, _tool_result
 
 
 def test_tool_name_keeps_only_allowed_characters():
