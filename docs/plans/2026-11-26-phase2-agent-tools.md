@@ -3,6 +3,7 @@
 - 日期：2026-11-26
 - 项目：project9 / Minimalist-agent-harness
 - 前置：第一阶段（纯聊天 + 设置）已提交 `856710a`
+- 进度：T1 已完成（`275a1ef`，测试修复 `97c82ff`），T2 进行中
 - 目标：接入真实 MCP 服务器，模型可自主调用工具，多步循环直到给出最终回答，全过程在 UI 可见、可停止、可持久化
 
 ## 1. 范围
@@ -173,7 +174,7 @@ def run_agent(
 
 T1 验收：
 
-- `uv add "mcp>=1.0"` 后 `uv run python -c "import mcp"` 正常
+- `uv add "mcp>=1.0,<2"` 后 `uv run python -c "import mcp"` 正常（2.x 移除了测试所需的 FastMCP，锁定 1.30.0）
 - 纯函数（配置解析、名称清洗、结果文本化）单测覆盖
 - 至少一个进程内集成测试：本地 stdio MCP 服务器 → start → list_tools → call_tool → close（可用 `mcp.server.fastmcp` 起测试服务器；确实不可行时用可注入的 fake session，并在 talking 说明原因）
 - 不修改 UI、`llm.py`、`agent.py`；ruff 与现有 25 个测试保持通过
