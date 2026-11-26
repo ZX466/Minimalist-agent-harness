@@ -1,0 +1,260 @@
+"""对话区：欢迎页 / 消息列表 / 气泡 / Markdown 渲染。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QTextDocument
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QScrollArea,
+    QSizePolicy,
+    QStackedWidget,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ..models import Message
+
+
+def markdown_to_html(text: str) -> str:
+    document = QTextDocument()
+    document.setMarkdown(text, QTextDocument.MarkdownDialectGitHub)
+    return document.toHtml()
+
+
+class MessageBubble(QWidget):
+    def __init__(self, message: Message, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.role = message.role
+        self._raw = message.content
+        self._raw_reasoning = message.reasoning
+        self._is_error = False
+
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 3, 0, 3)
+        outer.setSpacing(0)
+
+        self.bubble = QWidget(self)
+        self.bubble.setObjectName("UserBubble" if self.role == "user" else "AssistantBubble")
+        bubble_layout = QVBoxLayout(self.bubble)
+        bubble_layout.setContentsMargins(12, 9, 12, 9)
+        bubble_layout.setSpacing(8)
+
+        self.reasoning_toggle = QToolButton(self.bubble)
+        self.reasoning_toggle.setObjectName("ReasoningToggle")
+        self.reasoning_toggle.setText("▸ 思考过程")
+        self.reasoning_toggle.setCheckable(True)
+        self.reasoning_toggle.toggled.connect(self._toggle_reasoning)
+
+        self.reasoning_box = QWidget(self.bubble)
+        self.reasoning_box.setObjectName("ReasoningBox")
+        reasoning_layout = QVBoxLayout(self.reasoning_box)
+        reasoning_layout.setContentsMargins(10, 8, 10, 8)
+        self.reasoning_label = QLabel(self.reasoning_box)
+        self.reasoning_label.setObjectName("ReasoningText")
+        self.reasoning_label.setWordWrap(True)
+        self.reasoning_label.setTextFormat(Qt.PlainText)
+        self.reasoning_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        reasoning_layout.addWidget(self.reasoning_label)
+        self.reasoning_box.setVisible(False)
+
+        self.text_label = QLabel(self.bubble)
+        self.text_label.setObjectName("MessageText")
+        self.text_label.setWordWrap(True)
+        self.text_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.text_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.text_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self.text_label.setMinimumWidth(0)
+
+        if self.role == "assistant":
+            bubble_layout.addWidget(self.reasoning_toggle)
+            bubble_layout.addWidget(self.reasoning_box)
+        bubble_layout.addWidget(self.text_label)
+
+        if self.role == "user":
+            outer.addStretch(1)
+            outer.addWidget(self.bubble)
+        else:
+            outer.addWidget(self.bubble)
+            outer.addStretch(1)
+
+        if message.reasoning:
+            self.reasoning_label.setText(message.reasoning)
+            self.reasoning_toggle.setVisible(True)
+        else:
+            self.reasoning_toggle.setVisible(False)
+
+        if message.content:
+            if self.role == "user":
+                self.text_label.setTextFormat(Qt.PlainText)
+                self.text_label.setText(message.content)
+            else:
+                self.render_markdown()
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self.set_bubble_max_width(640)
+
+    # ------------------------------------------------------------------ 内容
+    @property
+    def content(self) -> str:
+        return self._raw
+
+    @property
+    def reasoning(self) -> str:
+        return self._raw_reasoning
+
+    def set_bubble_max_width(self, width: int) -> None:
+        limit = int(width * (0.82 if self.role == "user" else 0.94))
+        self.bubble.setMaximumWidth(max(240, limit))
+
+    def start_streaming(self, show_reasoning: bool = True) -> None:
+        self.text_label.setTextFormat(Qt.PlainText)
+        self.text_label.setText("▍")
+        self._show_reasoning = show_reasoning
+
+    def append_content(self, chunk: str) -> None:
+        self._raw += chunk
+        self.text_label.setTextFormat(Qt.PlainText)
+        self.text_label.setText(self._raw)
+
+    def append_reasoning(self, chunk: str) -> None:
+        self._raw_reasoning += chunk
+        self.reasoning_label.setText(self._raw_reasoning)
+        if not getattr(self, "_show_reasoning", True):
+            return
+        self.reasoning_toggle.setVisible(True)
+        if not self.reasoning_box.isVisible():
+            self.reasoning_toggle.setChecked(True)
+        self._toggle_reasoning(self.reasoning_toggle.isChecked())
+
+    def finish_streaming(self) -> None:
+        if not self._raw:
+            self.text_label.clear()
+            return
+        self.render_markdown()
+
+    def render_markdown(self) -> None:
+        self.text_label.setStyleSheet("")
+        self.text_label.setTextFormat(Qt.RichText)
+        self.text_label.setText(markdown_to_html(self._raw))
+
+    def set_error(self, text: str) -> None:
+        self._raw = text
+        self._is_error = True
+        self.text_label.setStyleSheet("color: #b23b3b;")
+        self.text_label.setTextFormat(Qt.PlainText)
+        self.text_label.setText(text)
+
+    def set_note(self, text: str) -> None:
+        self._is_error = False
+        self.text_label.setStyleSheet("color: #8b8b94; font-style: italic;")
+        self.text_label.setTextFormat(Qt.PlainText)
+        self.text_label.setText(text)
+
+    def _toggle_reasoning(self, checked: bool) -> None:
+        self.reasoning_box.setVisible(checked)
+        self.reasoning_toggle.setText("▾ 思考过程" if checked else "▸ 思考过程")
+
+
+class ChatView(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._bubbles: list[MessageBubble] = []
+        self._column_width = 720
+
+
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.stack = QStackedWidget(self)
+        layout.addWidget(self.stack)
+
+        self.stack.addWidget(self._build_welcome_page())
+
+        self.scroll = QScrollArea(self.stack)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget(self.scroll)
+        content.setObjectName("ChatContent")
+        content_layout = QHBoxLayout(content)
+        content_layout.setContentsMargins(16, 16, 16, 16)
+        content_layout.setSpacing(0)
+        content_layout.addStretch(1)
+        self.column = QWidget(content)
+        self.column.setMaximumWidth(self._column_width)
+        self.column_layout = QVBoxLayout(self.column)
+        self.column_layout.setContentsMargins(0, 0, 0, 0)
+        self.column_layout.setSpacing(2)
+        self.column_layout.addStretch(1)
+        content_layout.addWidget(self.column)
+        content_layout.addStretch(1)
+        self.scroll.setWidget(content)
+        self.stack.addWidget(self.scroll)
+
+        self.stack.setCurrentIndex(0)
+
+    def _build_welcome_page(self) -> QWidget:
+        page = QWidget(self)
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(10)
+        layout.addStretch(1)
+
+        logo = QLabel("◈", page)
+        logo.setObjectName("WelcomeLogo")
+        logo.setAlignment(Qt.AlignCenter)
+        layout.addWidget(logo)
+
+        title = QLabel("开始一段对话", page)
+        title.setObjectName("WelcomeTitle")
+        title.setAlignment(Qt.AlignCenter)
+        layout.addWidget(title)
+
+        subtitle = QLabel("在下方输入消息，Enter 发送，Shift+Enter 换行", page)
+        subtitle.setObjectName("HintLabel")
+        subtitle.setAlignment(Qt.AlignCenter)
+        layout.addWidget(subtitle)
+        layout.addStretch(1)
+        return page
+
+    # ------------------------------------------------------------------ 消息
+    def add_message(self, message: Message) -> MessageBubble:
+        bubble = MessageBubble(message, self.column)
+        bubble.set_bubble_max_width(self._column_width)
+        self._messages_layout().insertWidget(self._messages_layout().count() - 1, bubble)
+        self._bubbles.append(bubble)
+        if self.stack.currentIndex() != 1:
+            self.stack.setCurrentIndex(1)
+        self.scroll_to_bottom()
+        return bubble
+
+    def clear_messages(self) -> None:
+        layout = self._messages_layout()
+        while layout.count() > 1:
+            item = layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        self._bubbles.clear()
+        self.stack.setCurrentIndex(0)
+
+    def _messages_layout(self) -> QVBoxLayout:
+        return self.column_layout
+
+    def set_column_width(self, width: int) -> None:
+        self._column_width = max(360, width)
+        self.column.setMaximumWidth(self._column_width)
+        for bubble in self._bubbles:
+            bubble.set_bubble_max_width(self._column_width)
+
+    def scroll_to_bottom(self) -> None:
+        QTimer.singleShot(0, self._scroll_now)
+
+    def _scroll_now(self) -> None:
+        bar = self.scroll.verticalScrollBar()
+        bar.setValue(bar.maximum())

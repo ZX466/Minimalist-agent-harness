@@ -5,6 +5,17 @@
 # .codegraph 索引：每树本地各自生成
 .codegraph/
 
+# ===== 应用数据 =====
+# 会话、配置、keys 均存本地，不入 git
+data/
+
+# ===== Python =====
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
 # ===== OS / 编辑器 =====
 .DS_Store
 Thumbs.db
