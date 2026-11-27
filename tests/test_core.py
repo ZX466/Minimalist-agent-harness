@@ -105,6 +105,98 @@ def test_store_roundtrip(tmp_path):
     assert store.list_summaries() == []
 
 
+def test_legacy_and_tool_messages_roundtrip(tmp_path):
+    legacy = Message.from_dict(
+        {"id": "legacy", "role": "assistant", "content": "old answer"}
+    )
+    assert (legacy.tool_calls, legacy.tool_call_id, legacy.name, legacy.is_error) == (
+        [],
+        "",
+        "",
+        False,
+    )
+
+    call = {
+        "id": "call_0",
+        "type": "function",
+        "function": {"name": "notes__find", "arguments": "{"},
+    }
+    assistant = Message.from_dict(
+        {
+            "role": "assistant",
+            "tool_calls": [
+                call,
+                None,
+                {"id": "bad"},
+                {
+                    "id": "wrong_args",
+                    "type": "function",
+                    "function": {"name": "find", "arguments": {}},
+                },
+            ],
+        }
+    )
+    assert assistant.tool_calls == [call]
+
+    tool = Message(
+        role="tool",
+        content="bad JSON",
+        tool_call_id="call_0",
+        name="notes__find",
+        is_error=True,
+    )
+    conversation = Conversation(messages=[legacy, assistant, tool])
+    store = ConversationStore(tmp_path)
+    store.save(conversation)
+    saved = store.load(conversation.id)
+    assert saved is not None
+    assert saved.messages == conversation.messages
+    assert (
+        Message.from_dict(
+            {"tool_calls": {}, "tool_call_id": 9, "is_error": "false"}
+        ).to_dict()["is_error"]
+        is False
+    )
+
+
+def test_build_chat_messages_keeps_tool_transcript_and_filters_empty_messages(tmp_path):
+    call = {
+        "id": "a",
+        "type": "function",
+        "function": {"name": "notes__find", "arguments": "{}"},
+    }
+    messages = build_chat_messages(
+        Settings(system_prompt="System"),
+        [
+            Message(role="user", content="  "),
+            Message(role="user", content="Find it"),
+            Message(role="assistant", reasoning="private thought"),
+            Message(role="assistant", tool_calls=[call]),
+            Message(role="tool", content="discard", tool_call_id=" "),
+            Message(
+                role="tool",
+                content="",
+                tool_call_id="a",
+                name="notes__find",
+                is_error=True,
+            ),
+            Message(role="assistant", content="Done"),
+            Message(role="tool", content="other result", tool_call_id="b"),
+        ],
+        tmp_path,
+        tmp_path,
+    )
+
+    assert messages == [
+        {"role": "system", "content": "System"},
+        {"role": "user", "content": "Find it"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "content": "", "tool_call_id": "a", "name": "notes__find"},
+        {"role": "assistant", "content": "Done"},
+        {"role": "tool", "content": "other result", "tool_call_id": "b"},
+    ]
+
+
 def test_build_chat_messages(tmp_path):
     instructions = tmp_path / "instructions"
     skills = tmp_path / "skills"

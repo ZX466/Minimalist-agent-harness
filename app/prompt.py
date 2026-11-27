@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from .config import Settings
 from .models import Message
@@ -47,15 +48,22 @@ def build_chat_messages(
     history: list[Message],
     instructions_dir: Path,
     skills_dir: Path,
-) -> list[dict[str, str]]:
-    messages: list[dict[str, str]] = []
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
     system_prompt = build_system_prompt(settings, instructions_dir, skills_dir)
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     for message in history:
-        if message.role not in ("user", "assistant"):
+        payload: dict[str, Any] = {"role": message.role, "content": message.content}
+        if message.role == "tool":
+            if not message.tool_call_id.strip():
+                continue
+            payload["tool_call_id"] = message.tool_call_id
+            if message.name.strip():
+                payload["name"] = message.name
+        elif message.role == "assistant" and message.tool_calls:
+            payload["tool_calls"] = message.tool_calls
+        elif message.role not in ("user", "assistant") or not message.content.strip():
             continue
-        if not message.content.strip():
-            continue
-        messages.append({"role": message.role, "content": message.content})
+        messages.append(payload)
     return messages

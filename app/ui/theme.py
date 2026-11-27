@@ -99,6 +99,33 @@ QToolButton#ReasoningToggle {
 QToolButton#ReasoningToggle:hover {
     color: #4a4a52;
 }
+QFrame#ToolCallCard {
+    background: #f7f7f8;
+    border: 1px solid #e7e7ea;
+    border-radius: 10px;
+}
+QLabel#ToolTitle {
+    font-weight: 600;
+    font-size: 12px;
+}
+QLabel#ToolStatus {
+    color: #5a5a63;
+    font-size: 12px;
+}
+QToolButton#ToolDisclosure {
+    background: transparent;
+    border: none;
+    padding: 2px 0;
+    color: #5a5a63;
+    font-size: 12px;
+}
+QToolButton#ToolDisclosure:hover {
+    color: #1b1b1f;
+}
+QPlainTextEdit#ToolDetails {
+    font-family: "Consolas", monospace;
+    font-size: 12px;
+}
 QToolButton#IconButton {
     background: transparent;
     border: none;
