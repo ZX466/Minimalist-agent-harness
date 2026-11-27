@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtTest import QTest
@@ -5,34 +7,46 @@ from PySide6.QtWidgets import QApplication, QWidget
 
 import app.ui.main_window as main_window_module
 import app.ui.settings_panel as settings_panel_module
+from app.agent import AgentResult
 from app.config import Settings
+from app.llm import ToolCall
+from app.mcp_client import MCPTool, ServerStatus, ToolResult
 from app.models import Conversation, Message
 from app.storage import ConversationStore
-from app.ui.chat_view import ChatView
+from app.ui.chat_view import ChatView, MessageBubble, ToolCallCard
 from app.ui.composer import Composer
 from app.ui.main_window import MainWindow
 from app.ui.settings_panel import SettingsPanel, soft_wrap
+from app.ui.theme import QSS
 
 
-class FakeWorker(QObject):
+class FakeAgentWorker(QObject):
     delta = Signal(str)
     reasoning = Signal(str)
-    completed = Signal(str)
+    tool_started = Signal(object)
+    tool_finished = Signal(object, object)
+    completed = Signal(object)
     failed = Signal(str)
     finished = Signal()
 
-    def __init__(self, client, messages, *, temperature, max_tokens, parent=None) -> None:
+    def __init__(
+        self, client, messages, tools, executor, *, temperature, max_tokens, parent=None
+    ) -> None:
         super().__init__(parent)
+        self.messages = messages
+        self.tools = tools
+        self.executor = executor
         self._cancelled = False
 
     def start(self) -> None:
-        QTimer.singleShot(10, self._emit)
+        pass
 
-    def _emit(self) -> None:
-        self.reasoning.emit("思考中")
-        self.delta.emit("你好")
-        self.delta.emit("，世界")
-        self.completed.emit("你好，世界")
+    def complete(self, *messages, content="", reasoning="", stopped=False) -> None:
+        self.completed.emit(
+            AgentResult(
+                content, reasoning, [*self.messages, *messages], stopped=stopped
+            )
+        )
         self.finished.emit()
 
     def cancel(self) -> None:
@@ -41,6 +55,81 @@ class FakeWorker(QObject):
     @property
     def cancelled(self) -> bool:
         return self._cancelled
+
+
+class FakeMCPManager:
+    def __init__(self) -> None:
+        self.started = False
+        self.closed = False
+
+    def start(self) -> None:
+        self.started = True
+
+    def list_tools(self):
+        assert self.started and not self.closed
+        return [
+            MCPTool("notes__find", "notes", "find", "Find a note", {"type": "object"})
+        ]
+
+    def server_status(self):
+        return [ServerStatus("notes", "stdio", True, 1)]
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeMCPStartWorker(QObject):
+    completed = Signal(object)
+    failed = Signal(str)
+    finished = Signal()
+
+    def __init__(self, manager, parent=None) -> None:
+        super().__init__(parent)
+        self.manager = manager
+        self.start_requested = False
+        self.cancelled = False
+
+    def start(self) -> None:
+        self.start_requested = True
+
+    def succeed(self) -> None:
+        self.manager.start()
+        self.completed.emit(self.manager.server_status())
+
+    def cancel(self) -> None:
+        self.cancelled = True
+
+    def finish(self) -> None:
+        self.manager.close()
+        self.finished.emit()
+
+
+@pytest.fixture
+def fake_workers(monkeypatch):
+    monkeypatch.setattr(main_window_module, "AgentWorker", FakeAgentWorker)
+    monkeypatch.setattr(main_window_module, "MCPManager", FakeMCPManager)
+    monkeypatch.setattr(main_window_module, "MCPStartWorker", FakeMCPStartWorker)
+    monkeypatch.setattr(
+        main_window_module, "save_settings", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        settings_panel_module, "save_settings", lambda *args, **kwargs: None
+    )
+
+
+def chat_rows(view):
+    return [
+        view.column_layout.itemAt(i).widget()
+        for i in range(view.column_layout.count() - 1)
+    ]
+
+
+def tool_call_dict(call):
+    return {
+        "id": call.id,
+        "type": "function",
+        "function": {"name": call.name, "arguments": call.arguments},
+    }
 
 
 @pytest.fixture(scope="module")
@@ -56,6 +145,108 @@ def test_chat_view_add_message(app):
     assert view.stack.currentIndex() == 1
     view.clear_messages()
     assert view.stack.currentIndex() == 0
+
+
+def test_chat_view_tool_card_expands_and_clears(app):
+    view = ChatView()
+    view.setStyleSheet(QSS)
+    card = view.add_tool_card("a", "notes__find", '{"q":"note"}')
+
+    assert card.title_label.text() == "notes__find"
+    assert card.status_label.text() == "运行中"
+    assert card.arguments_edit.toPlainText() == '{\n  "q": "note"\n}'
+    assert card.arguments_edit.isHidden()
+    card.arguments_toggle.click()
+    assert not card.arguments_edit.isHidden()
+
+    view.finish_tool_card("a", "<b>not markup</b>", is_error=True)
+    assert card.status_label.text() == "失败"
+    assert card.result_edit.toPlainText() == "<b>not markup</b>"
+    assert card.result_edit.isHidden()
+    card.result_toggle.click()
+    assert not card.result_edit.isHidden()
+
+    view.set_column_width(400)
+    assert card.frame.maximumWidth() <= 400
+    view.resize(460, 400)
+    view.show()
+    try:
+        app.processEvents()
+        assert (
+            card.title_label.width()
+            >= card.title_label.fontMetrics().horizontalAdvance("notes__find")
+        )
+    finally:
+        view.close()
+    view.clear_messages()
+    assert chat_rows(view) == []
+    assert view.stack.currentIndex() == 0
+
+    assert (
+        view.add_message(
+            Message(role="tool", tool_call_id="a", content="restored", name="other")
+        )
+        is None
+    )
+    (new_card,) = chat_rows(view)
+    assert new_card is not card
+    assert new_card.title_label.text() == "other"
+    assert new_card.status_label.text() == "完成"
+
+
+def test_chat_view_replays_an_empty_assistant_and_reused_call_ids(app):
+    view = ChatView()
+    first = ToolCall("call_0", "notes__find", "not-json")
+    second = ToolCall("call_0", "notes__read", "{}")
+
+    assert (
+        view.add_message(Message(role="assistant", tool_calls=[tool_call_dict(first)]))
+        is None
+    )
+    view.add_message(
+        Message(
+            role="tool", tool_call_id=first.id, content="first result", is_error=True
+        )
+    )
+    bubble = view.add_message(
+        Message(
+            role="assistant", content="Retrying", tool_calls=[tool_call_dict(second)]
+        )
+    )
+    view.add_message(
+        Message(role="tool", tool_call_id=second.id, content="second result")
+    )
+
+    first_card, message_bubble, second_card = chat_rows(view)
+    assert message_bubble is bubble
+    assert first_card.arguments_edit.toPlainText() == "not-json"
+    assert first_card.result_edit.toPlainText() == "first result"
+    assert first_card.status_label.text() == "失败"
+    assert second_card.result_edit.toPlainText() == "second result"
+    assert second_card.status_label.text() == "完成"
+    view.set_column_width(400)
+    assert first_card.frame.maximumWidth() == second_card.frame.maximumWidth() <= 400
+
+
+def test_chat_view_pairs_duplicate_ids_with_each_card_in_one_batch(app):
+    view = ChatView()
+    first = ToolCall("same", "notes__find", "{}")
+    second = ToolCall("same", "notes__read", "{}")
+    view.add_message(
+        Message(
+            role="assistant", tool_calls=[tool_call_dict(first), tool_call_dict(second)]
+        )
+    )
+    view.add_message(Message(role="tool", tool_call_id="same", content="found"))
+    view.add_message(
+        Message(role="tool", tool_call_id="same", content="cannot read", is_error=True)
+    )
+
+    first_card, second_card = chat_rows(view)
+    assert first_card.result_edit.toPlainText() == "found"
+    assert first_card.status_label.text() == "完成"
+    assert second_card.result_edit.toPlainText() == "cannot read"
+    assert second_card.status_label.text() == "失败"
 
 
 def test_composer_submit(app):
@@ -148,17 +339,23 @@ def test_settings_panel_fetch_models(app, monkeypatch):
         panel.deleteLater()
 
 
-def test_send_message_streams_to_disk(app, tmp_path, monkeypatch):
-    monkeypatch.setattr(main_window_module, "StreamWorker", FakeWorker)
-    monkeypatch.setattr("app.ui.main_window.save_settings", lambda *args, **kwargs: None)
-    monkeypatch.setattr("app.ui.settings_panel.save_settings", lambda *args, **kwargs: None)
-
+def test_send_message_streams_to_disk(app, tmp_path, fake_workers):
     store = ConversationStore(tmp_path)
     window = MainWindow(Settings(model="model-a"), store)
     try:
         window.send_message("hi")
         assert window.generating is True
-        QTest.qWait(200)
+        assert list(tmp_path.glob("*.json")) == []
+        worker = window.worker
+        assert worker.tools == []
+        worker.reasoning.emit("思考中")
+        worker.delta.emit("你好")
+        worker.delta.emit("，世界")
+        worker.complete(
+            {"role": "assistant", "content": "你好，世界"},
+            content="你好，世界",
+            reasoning="思考中",
+        )
         assert window.generating is False
         assert window.conversation is not None
         last = window.conversation.messages[-1]
@@ -174,11 +371,22 @@ def test_send_message_streams_to_disk(app, tmp_path, monkeypatch):
 
 
 def test_main_window_opens_conversation(app, tmp_path, monkeypatch):
-    monkeypatch.setattr("app.ui.main_window.save_settings", lambda *args, **kwargs: None)
-    monkeypatch.setattr("app.ui.settings_panel.save_settings", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        "app.ui.main_window.save_settings", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "app.ui.settings_panel.save_settings", lambda *args, **kwargs: None
+    )
     store = ConversationStore(tmp_path)
     conversation = Conversation()
     conversation.add_user_message("你好")
+    call = ToolCall("a", "notes__find", '{"q":"text"}')
+    conversation.messages.extend(
+        [
+            Message(role="assistant", tool_calls=[tool_call_dict(call)]),
+            Message(role="tool", tool_call_id=call.id, name=call.name, content="found"),
+        ]
+    )
     store.save(conversation)
 
     window = MainWindow(Settings(model="model-a"), store)
@@ -189,8 +397,272 @@ def test_main_window_opens_conversation(app, tmp_path, monkeypatch):
         assert window.conversation is not None
         assert window.conversation.id == conversation.id
         assert window.chat_view.stack.currentIndex() == 1
+        user, card = chat_rows(window.chat_view)
+        assert user.role == "user"
+        assert isinstance(card, ToolCallCard)
+        assert '"q": "text"' in card.arguments_edit.toPlainText()
+        assert card.result_edit.toPlainText() == "found"
         window.new_conversation()
         assert window.conversation is None
         assert window.chat_view.stack.currentIndex() == 0
     finally:
         window.close()
+
+
+def test_agent_round_displays_ordered_cards_and_persists_tool_metadata(
+    app, tmp_path, fake_workers
+):
+    store = ConversationStore(tmp_path)
+    window = MainWindow(Settings(model="model-a", mcp_master_enabled=True), store)
+    startup = window._mcp_start_worker
+    try:
+        assert startup.start_requested and not startup.manager.started
+        startup.succeed()
+        assert window._mcp_statuses == [ServerStatus("notes", "stdio", True, 1)]
+        window.send_message("Find note")
+        worker = window.worker
+        assert worker.executor is startup.manager
+        assert worker.tools == [
+            {
+                "type": "function",
+                "function": {
+                    "name": "notes__find",
+                    "description": "Find a note",
+                    "parameters": {"type": "object"},
+                },
+            }
+        ]
+        call = ToolCall("a", "notes__find", '{"q":"test"}')
+        worker.reasoning.emit("Looking up")
+        worker.delta.emit("Checking")
+        worker.tool_started.emit(call)
+        worker.tool_finished.emit(call, ToolResult("no match", True))
+        worker.reasoning.emit("Summarizing")
+        worker.delta.emit("Done")
+        assert list(tmp_path.glob("*.json")) == []
+
+        worker.complete(
+            {
+                "role": "assistant",
+                "content": "Checking",
+                "reasoning": "intermediate",
+                "tool_calls": [tool_call_dict(call)],
+            },
+            {"role": "tool", "tool_call_id": "a", "content": "no match"},
+            {"role": "assistant", "content": "Done"},
+            content="Done",
+            reasoning="Looking up\n\nSummarizing",
+        )
+
+        user, first, card, last = chat_rows(window.chat_view)
+        assert isinstance(user, MessageBubble) and user.role == "user"
+        assert first.content == "Checking"
+        assert isinstance(card, ToolCallCard) and card.status_label.text() == "失败"
+        assert card.result_edit.toPlainText() == "no match"
+        assert last.content == "Done"
+        saved = json.loads(
+            store.path_for(window.conversation.id).read_text(encoding="utf-8")
+        )["messages"]
+        assert [message["role"] for message in saved] == [
+            "user",
+            "assistant",
+            "tool",
+            "assistant",
+        ]
+        assert (
+            saved[1]["tool_calls"] == [tool_call_dict(call)]
+            and saved[1]["reasoning"] == ""
+        )
+        assert (
+            saved[2]["tool_call_id"] == "a"
+            and saved[2]["name"] == call.name
+            and saved[2]["is_error"]
+        )
+        assert saved[3]["reasoning"] == "Looking up\n\nSummarizing"
+
+        window.settings.mcp_master_enabled = False
+        window.send_message("Without tools")
+        worker = window.worker
+        assert worker.tools == [] and worker.executor is not startup.manager
+        assert worker.executor.call_tool(call.name, {}).is_error
+        worker.complete(stopped=True)
+    finally:
+        window.close()
+        startup.finish()
+        app.processEvents()
+
+
+def test_failed_agent_round_leaves_saved_conversation_untouched(
+    app, tmp_path, fake_workers
+):
+    store = ConversationStore(tmp_path)
+    conversation = Conversation()
+    conversation.add_user_message("Previous turn")
+    store.save(conversation)
+    saved_path = store.path_for(conversation.id)
+    before = saved_path.read_bytes()
+    window = MainWindow(Settings(), store)
+    try:
+        window.open_conversation(conversation.id)
+        window.send_message("This turn fails")
+        worker = window.worker
+        worker.delta.emit("Partial")
+        worker.failed.emit("Backend unavailable")
+        worker.finished.emit()
+
+        assert saved_path.read_bytes() == before
+        assert window.conversation.messages == conversation.messages
+        assert (
+            "Backend unavailable" in chat_rows(window.chat_view)[-1].text_label.text()
+        )
+        assert not window.generating
+    finally:
+        window.close()
+
+
+def test_rename_keeps_a_round_completed_while_the_dialog_is_open(
+    app, tmp_path, fake_workers, monkeypatch
+):
+    store = ConversationStore(tmp_path)
+    conversation = Conversation()
+    conversation.add_user_message("Previous turn")
+    store.save(conversation)
+    window = MainWindow(Settings(), store)
+    try:
+        window.open_conversation(conversation.id)
+        window.send_message("New question")
+        worker = window.worker
+
+        def dialog_returns_after_worker_completes(*args, **kwargs):
+            worker.delta.emit("New answer")
+            worker.complete(
+                {"role": "assistant", "content": "New answer"}, content="New answer"
+            )
+            return "Renamed", True
+
+        monkeypatch.setattr(
+            main_window_module.QInputDialog,
+            "getText",
+            dialog_returns_after_worker_completes,
+        )
+        window.rename_conversation(conversation.id)
+
+        saved = store.load(conversation.id)
+        assert saved.title == window.conversation.title == "Renamed"
+        assert [message.content for message in saved.messages] == [
+            "Previous turn",
+            "New question",
+            "New answer",
+        ]
+    finally:
+        window.close()
+
+
+def test_filtered_tool_call_does_not_leave_an_unmatched_saved_result(
+    app, tmp_path, fake_workers
+):
+    store = ConversationStore(tmp_path)
+    window = MainWindow(Settings(), store)
+    try:
+        window.send_message("Find notes")
+        bad_call = ToolCall("a", "", "{}")
+        worker = window.worker
+        worker.tool_started.emit(bad_call)
+        worker.tool_finished.emit(bad_call, ToolResult("Missing tool name", True))
+        worker.delta.emit("Done")
+        worker.complete(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [tool_call_dict(bad_call)],
+            },
+            {"role": "tool", "tool_call_id": "a", "content": "Missing tool name"},
+            {"role": "assistant", "content": "Done"},
+            content="Done",
+        )
+
+        saved = store.load(window.conversation.id)
+        assert [message.role for message in saved.messages] == ["user", "assistant"]
+        assert saved.messages[-1].content == "Done"
+    finally:
+        window.close()
+
+
+def test_stop_preserves_completed_tool_and_ends_unfinished_card(
+    app, tmp_path, fake_workers
+):
+    store = ConversationStore(tmp_path)
+    window = MainWindow(Settings(), store)
+    try:
+        window.send_message("Find notes")
+        worker = window.worker
+        first = ToolCall("a", "notes__find", "{}")
+        second = ToolCall("b", "notes__read", "{}")
+        worker.tool_started.emit(first)
+        worker.tool_finished.emit(first, ToolResult("found"))
+        worker.tool_started.emit(second)
+        window.stop_generation()
+        assert worker.cancelled
+        worker.complete(
+            {"role": "assistant", "content": "", "tool_calls": [tool_call_dict(first)]},
+            {"role": "tool", "tool_call_id": "a", "content": "found"},
+            stopped=True,
+        )
+
+        saved = store.load(window.conversation.id)
+        assert [message.role for message in saved.messages] == [
+            "user",
+            "assistant",
+            "tool",
+        ]
+        assert saved.messages[1].tool_calls == [tool_call_dict(first)]
+        _, done, stopped = chat_rows(window.chat_view)
+        assert done.status_label.text() == "完成"
+        assert stopped.status_label.text() == "失败"
+        assert stopped.result_edit.toPlainText() == "已停止"
+    finally:
+        window.close()
+
+
+def test_close_waits_for_agent_before_cancelling_mcp_startup(
+    app, tmp_path, fake_workers
+):
+    window = MainWindow(Settings(mcp_master_enabled=True), ConversationStore(tmp_path))
+    startup = window._mcp_start_worker
+    window.show()
+    try:
+        window.send_message("MCP still starting")
+        worker = window.worker
+        assert worker.tools == [] and worker.executor is not startup.manager
+        assert not window.close()
+        assert worker.cancelled and not startup.cancelled
+        assert window.isVisible()
+
+        worker.complete(stopped=True)
+        app.processEvents()
+        assert startup.cancelled and not startup.manager.closed
+        assert window.isVisible()
+
+        startup.finish()
+        app.processEvents()
+        assert startup.manager.closed and not window.isVisible()
+    finally:
+        window.close()
+
+
+def test_mcp_start_worker_reports_errors_and_closes_the_manager(app):
+    from app.worker import MCPStartWorker
+
+    class FailingManager(FakeMCPManager):
+        def start(self) -> None:
+            raise RuntimeError("startup failed")
+
+    manager = FailingManager()
+    worker = MCPStartWorker(manager)
+    failures = []
+    worker.failed.connect(failures.append)
+
+    worker.run()
+
+    assert failures and "startup failed" in failures[0]
+    assert manager.closed

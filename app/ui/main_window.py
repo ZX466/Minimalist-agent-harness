@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from PySide6.QtCore import QTimer
 from PySide6.QtGui import QCloseEvent
@@ -17,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..agent import AgentResult, mcp_tools_to_openai
 from ..config import (
     APP_NAME,
     INSTRUCTIONS_DIR,
@@ -26,11 +30,12 @@ from ..config import (
     load_settings,
     save_settings,
 )
-from ..llm import OpenAICompatibleClient
-from ..models import Conversation, Message
+from ..llm import OpenAICompatibleClient, ToolCall
+from ..mcp_client import MCPManager, ServerStatus, ToolResult
+from ..models import Conversation, Message, derive_title
 from ..prompt import build_chat_messages
 from ..storage import ConversationStore
-from ..worker import StreamWorker
+from ..worker import AgentWorker, MCPStartWorker
 from .chat_view import ChatView, MessageBubble
 from .composer import Composer
 from .settings_panel import SettingsPanel
@@ -50,6 +55,17 @@ def list_prompt_files(directory: Path) -> list[tuple[str, int]]:
     return files
 
 
+class _UnavailableTools:
+    def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        *,
+        timeout: float = 120.0,
+    ) -> ToolResult:
+        return ToolResult("MCP 工具当前不可用", is_error=True)
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -62,10 +78,20 @@ class MainWindow(QMainWindow):
         self.store = store or ConversationStore()
 
         self.conversation: Conversation | None = None
-        self.worker: StreamWorker | None = None
+        self.worker: AgentWorker | None = None
         self.bubble: MessageBubble | None = None
-        self.assistant_message: Message | None = None
         self.generating = False
+        self._pending_user: Message | None = None
+        self._sent_count = 0
+        self._tool_results: dict[str, deque[tuple[str, bool]]] = {}
+        self._running_tool_ids: set[str] = set()
+        self._closing = False
+
+        self._mcp_manager: MCPManager | None = None
+        self._mcp_start_worker: MCPStartWorker | None = None
+        self._mcp_ready = False
+        self._mcp_statuses: list[ServerStatus] = []
+        self._mcp_error = ""
 
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(900, 600)
@@ -75,6 +101,36 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._refresh_sidebar()
         QTimer.singleShot(0, self._apply_layout_widths)
+        if self.settings.mcp_master_enabled:
+            self._start_mcp()
+
+    def _start_mcp(self) -> None:
+        manager = MCPManager()
+        worker = MCPStartWorker(manager, parent=self)
+        worker.completed.connect(self._on_mcp_started)
+        worker.failed.connect(self._on_mcp_start_failed)
+        worker.finished.connect(self._on_mcp_worker_finished)
+        self._mcp_manager = manager
+        self._mcp_start_worker = worker
+        worker.start()
+
+    def _on_mcp_started(self, statuses: list[ServerStatus]) -> None:
+        self._mcp_statuses = statuses
+        self._mcp_ready = True
+
+    def _on_mcp_start_failed(self, message: str) -> None:
+        self._mcp_error = message
+        self._mcp_ready = False
+
+    def _on_mcp_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is self._mcp_start_worker:
+            self._mcp_start_worker = None
+            self._mcp_manager = None
+            self._mcp_ready = False
+        if worker is not None:
+            worker.deleteLater()
+        self._resume_close()
 
     # ------------------------------------------------------------------ 构建
     def _build_ui(self) -> None:
@@ -237,18 +293,20 @@ class MainWindow(QMainWindow):
                 message.role == "assistant"
                 and not message.content.strip()
                 and not message.reasoning.strip()
+                and not message.tool_calls
             ):
                 continue
             self.chat_view.add_message(message)
         self._refresh_sidebar()
         self.composer.focus_input()
 
+    def _get_conversation(self, conversation_id: str) -> Conversation | None:
+        if self.conversation is not None and self.conversation.id == conversation_id:
+            return self.conversation
+        return self.store.load(conversation_id)
+
     def rename_conversation(self, conversation_id: str) -> None:
-        conversation = (
-            self.conversation
-            if self.conversation and self.conversation.id == conversation_id
-            else self.store.load(conversation_id)
-        )
+        conversation = self._get_conversation(conversation_id)
         if conversation is None:
             return
         title, ok = QInputDialog.getText(
@@ -259,6 +317,10 @@ class MainWindow(QMainWindow):
         )
         title = title.strip()
         if not ok or not title:
+            return
+        # 等待输入期间，后台回复可能已经保存了更新的会话。
+        conversation = self._get_conversation(conversation_id)
+        if conversation is None:
             return
         conversation.title = title
         conversation.touch()
@@ -285,46 +347,52 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 发送
     def send_message(self, text: str) -> None:
-        if self.generating or not text.strip():
+        text = text.strip()
+        if self._closing or self.worker is not None or not text:
             return
         if self.conversation is None:
             self.conversation = Conversation()
         conversation = self.conversation
 
-        user_message = conversation.add_user_message(text.strip(), model=self.settings.model)
+        user_message = Message(role="user", content=text, model=self.settings.model)
+        self._pending_user = user_message
         self.chat_view.add_message(user_message)
-
-        assistant = conversation.add_assistant_message(model=self.settings.model)
-        self.assistant_message = assistant
-        self.bubble = self.chat_view.add_message(assistant)
-        self.bubble.start_streaming(self.settings.show_reasoning)
-
         self.composer.clear_input()
         self.composer.set_generating(True)
         self.generating = True
-        self.store.save(conversation)
-        self._refresh_sidebar()
 
         messages = build_chat_messages(
             self.settings,
-            conversation.messages,
+            [*conversation.messages, user_message],
             INSTRUCTIONS_DIR,
             SKILLS_DIR,
         )
+        self._sent_count = len(messages)
+        manager = (
+            self._mcp_manager
+            if self.settings.mcp_master_enabled and self._mcp_ready
+            else None
+        )
+        tools = mcp_tools_to_openai(manager.list_tools()) if manager is not None else []
+        executor = manager if manager is not None else _UnavailableTools()
         client = OpenAICompatibleClient(
             base_url=self.settings.base_url,
             api_key=self.settings.api_key,
-            model=self.settings.model,
+            model=user_message.model,
         )
-        worker = StreamWorker(
+        worker = AgentWorker(
             client,
             messages,
+            tools,
+            executor,
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_tokens,
             parent=self,
         )
         worker.delta.connect(self._on_delta)
         worker.reasoning.connect(self._on_reasoning)
+        worker.tool_started.connect(self._on_tool_started)
+        worker.tool_finished.connect(self._on_tool_finished)
         worker.completed.connect(self._on_completed)
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_worker_finished)
@@ -335,49 +403,113 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             self.worker.cancel()
 
+    def _ensure_bubble(self) -> MessageBubble:
+        if self.bubble is None:
+            model = (
+                self._pending_user.model
+                if self._pending_user is not None
+                else self.settings.model
+            )
+            bubble = self.chat_view.add_message(Message(role="assistant", model=model))
+            assert bubble is not None
+            bubble.start_streaming(self.settings.show_reasoning)
+            self.bubble = bubble
+        return self.bubble
+
     def _on_delta(self, chunk: str) -> None:
-        if self.bubble is not None:
-            self.bubble.append_content(chunk)
-            self.chat_view.scroll_to_bottom()
+        self._ensure_bubble().append_content(chunk)
+        self.chat_view.scroll_to_bottom()
 
     def _on_reasoning(self, chunk: str) -> None:
-        if self.bubble is not None:
-            self.bubble.append_reasoning(chunk)
-            self.chat_view.scroll_to_bottom()
+        self._ensure_bubble().append_reasoning(chunk)
+        self.chat_view.scroll_to_bottom()
 
-    def _on_completed(self, text: str) -> None:
-        bubble = self.bubble
-        assistant = self.assistant_message
-        if bubble is not None:
-            bubble.finish_streaming()
-        if assistant is not None and self.conversation is not None:
-            content = bubble.content if bubble is not None else text
-            reasoning = bubble.reasoning if bubble is not None else ""
-            assistant.content = content
-            assistant.reasoning = reasoning
-            if not content.strip() and not reasoning.strip():
-                self.conversation.messages = [
-                    message
-                    for message in self.conversation.messages
-                    if message is not assistant
-                ]
-                if bubble is not None:
-                    cancelled = self.worker is not None and self.worker.cancelled
-                    bubble.set_note("已停止" if cancelled else "（没有返回内容）")
-            self.conversation.touch()
-            self.store.save(self.conversation)
+    def _on_tool_started(self, call: ToolCall) -> None:
+        if self.bubble is not None:
+            self.bubble.finish_streaming()
+            self.bubble = None
+        self.chat_view.add_tool_card(call.id, call.name or call.id, call.arguments)
+        self._running_tool_ids.add(call.id)
+
+    def _on_tool_finished(self, call: ToolCall, result: ToolResult) -> None:
+        self.chat_view.finish_tool_card(call.id, result.content, result.is_error)
+        self._running_tool_ids.discard(call.id)
+        # 缺少 ID 的调用可能在后续步骤复用 call_0，按出现顺序保存元数据。
+        self._tool_results.setdefault(call.id, deque()).append(
+            (call.name, result.is_error)
+        )
+
+    def _finish_tool_cards(self, message: str) -> None:
+        for call_id in self._running_tool_ids:
+            self.chat_view.finish_tool_card(call_id, message, is_error=True)
+
+    def _messages_from_result(self, result: AgentResult, model: str) -> list[Message]:
+        messages = []
+        names: dict[str, str] = {}
+        for payload in result.messages[self._sent_count :]:
+            if payload.get("role") not in ("assistant", "tool"):
+                continue
+            message = Message.from_dict({**payload, "model": model, "reasoning": ""})
+            if message.role == "assistant":
+                names = {
+                    call["id"]: call["function"]["name"] for call in message.tool_calls
+                }
+            else:
+                metadata = self._tool_results.get(message.tool_call_id)
+                if metadata:
+                    message.name, message.is_error = metadata.popleft()
+                if message.tool_call_id not in names:
+                    continue
+                if not message.name:
+                    message.name = names[message.tool_call_id]
+            messages.append(message)
+
+        assistant = next(
+            (message for message in reversed(messages) if message.role == "assistant"),
+            None,
+        )
+        if assistant is not None:
+            assistant.reasoning = result.reasoning
+        return [
+            message
+            for message in messages
+            if message.role == "tool"
+            or message.content.strip()
+            or message.reasoning.strip()
+            or message.tool_calls
+        ]
+
+    def _on_completed(self, result: AgentResult) -> None:
+        if self.bubble is not None:
+            self.bubble.finish_streaming()
+        self._finish_tool_cards("已停止" if result.stopped else "工具调用未返回结果")
+        conversation, user = self.conversation, self._pending_user
+        if conversation is not None and user is not None:
+            messages = self._messages_from_result(result, user.model)
+            if not messages and self.bubble is None and not self._running_tool_ids:
+                self._ensure_bubble().set_note(
+                    "已停止" if result.stopped else "（没有返回内容）"
+                )
+            updated = replace(
+                conversation,
+                title=conversation.title
+                if conversation.messages
+                else derive_title(user.content),
+                messages=[*conversation.messages, user, *messages],
+            )
+            updated.touch()
+            try:
+                self.store.save(updated)
+            except OSError as exc:
+                self.bubble = None
+                self._ensure_bubble().set_error(f"保存会话失败。{exc}")
+            else:
+                self.conversation = updated
         self._finish_generation()
 
     def _on_failed(self, message: str) -> None:
-        if self.bubble is not None:
-            self.bubble.set_error(f"请求失败：{message}")
-        assistant = self.assistant_message
-        if assistant is not None and self.conversation is not None:
-            self.conversation.messages = [
-                item for item in self.conversation.messages if item is not assistant
-            ]
-            self.conversation.touch()
-            self.store.save(self.conversation)
+        self._finish_tool_cards("请求已结束")
+        self._ensure_bubble().set_error(f"请求失败：{message}")
         self._finish_generation()
 
     def _on_worker_finished(self) -> None:
@@ -386,13 +518,18 @@ class MainWindow(QMainWindow):
             self.worker = None
         if worker is not None:
             worker.deleteLater()
+        self._resume_close()
 
     def _finish_generation(self) -> None:
         self.generating = False
         self.bubble = None
-        self.assistant_message = None
+        self._pending_user = None
+        self._sent_count = 0
+        self._running_tool_ids.clear()
+        self._tool_results.clear()
         self.composer.set_generating(False)
-        self.composer.focus_input()
+        if not self._closing:
+            self.composer.focus_input()
         self._refresh_sidebar()
 
     def _on_model_changed(self, model: str) -> None:
@@ -408,11 +545,22 @@ class MainWindow(QMainWindow):
         self.composer.set_models(models)
 
     # ------------------------------------------------------------------ 关闭
+    def _resume_close(self) -> None:
+        if self._closing and self.worker is None:
+            self.close()
+
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
+        self.composer.setEnabled(False)
+        # 等 finished 信号继续关窗，避免在 GUI 线程等同步请求或 MCP 握手。
         if self.worker is not None:
+            event.ignore()
             self.worker.cancel()
-            self.worker.wait(2000)
-            self.worker = None
+            return
+        if self._mcp_start_worker is not None:
+            event.ignore()
+            self._mcp_start_worker.cancel()
+            return
         self.settings.window_geometry = [
             self.geometry().x(),
             self.geometry().y(),

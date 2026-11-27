@@ -11,6 +11,7 @@ from PySide6.QtCore import QThread, Signal
 
 from .agent import AgentCallbacks, AgentResult, ToolExecutor, run_agent
 from .llm import ChatError, OpenAICompatibleClient, fetch_models
+from .mcp_client import MCPManager
 
 
 class StreamWorker(QThread):
@@ -134,6 +135,37 @@ class AgentWorker(QThread):
             self.completed.emit(AgentResult("", "", list(self._messages), stopped=True))
         else:
             self.failed.emit(message)
+
+
+class MCPStartWorker(QThread):
+    """后台启动 MCP，并在取消后于同一 worker 中清理连接。"""
+
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, manager: MCPManager, parent=None) -> None:
+        super().__init__(parent)
+        self._manager = manager
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def run(self) -> None:
+        try:
+            if self._cancel.is_set():
+                return
+            self._manager.start()
+            if not self._cancel.is_set():
+                self.completed.emit(self._manager.server_status())
+                self._cancel.wait()
+        except Exception as exc:  # noqa: BLE001 - 启动失败不影响普通聊天
+            self.failed.emit(str(exc))
+        finally:
+            try:
+                self._manager.close()
+            except Exception as exc:  # noqa: BLE001 - 清理失败也要通知主窗口
+                self.failed.emit(str(exc))
 
 
 class ModelsWorker(QThread):

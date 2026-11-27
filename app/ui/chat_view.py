@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+from collections import deque
+
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QTextDocument
+from PySide6.QtGui import QFontDatabase, QTextDocument
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QScrollArea,
     QSizePolicy,
     QStackedWidget,
@@ -17,6 +21,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..models import Message
+from .theme import DANGER
 
 
 def markdown_to_html(text: str) -> str:
@@ -158,10 +163,88 @@ class MessageBubble(QWidget):
         self.reasoning_toggle.setText("▾ 思考过程" if checked else "▸ 思考过程")
 
 
+class ToolCallCard(QWidget):
+    def __init__(
+        self, name: str, arguments: str, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        outer = QHBoxLayout(self)
+        outer.setContentsMargins(0, 3, 0, 3)
+        self.frame = QFrame(self)
+        self.frame.setObjectName("ToolCallCard")
+        outer.addWidget(self.frame)
+        outer.addStretch(1)
+
+        layout = QVBoxLayout(self.frame)
+        layout.setContentsMargins(12, 9, 12, 9)
+        layout.setSpacing(6)
+        header = QHBoxLayout()
+        self.title_label = QLabel(name, self.frame)
+        self.title_label.setObjectName("ToolTitle")
+        self.title_label.setTextFormat(Qt.PlainText)
+        self.title_label.setWordWrap(True)
+        self.status_label = QLabel("运行中", self.frame)
+        self.status_label.setObjectName("ToolStatus")
+        header.addWidget(self.title_label, 1)
+        header.addWidget(self.status_label)
+        layout.addLayout(header)
+
+        self.arguments_toggle, self.arguments_edit = self._add_disclosure(
+            layout, "参数"
+        )
+        try:
+            formatted = json.dumps(json.loads(arguments), ensure_ascii=False, indent=2)
+        except (ValueError, RecursionError):
+            formatted = arguments
+        self.arguments_edit.setPlainText(formatted)
+        self.arguments_toggle.setVisible(bool(arguments))
+
+        self.result_toggle, self.result_edit = self._add_disclosure(layout, "结果")
+        self.result_toggle.hide()
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self.set_bubble_max_width(640)
+
+    def _add_disclosure(
+        self, layout: QVBoxLayout, title: str
+    ) -> tuple[QToolButton, QPlainTextEdit]:
+        toggle = QToolButton(self.frame)
+        toggle.setObjectName("ToolDisclosure")
+        toggle.setCheckable(True)
+        toggle.setText(f"▸ {title}")
+        detail = QPlainTextEdit(self.frame)
+        detail.setObjectName("ToolDetails")
+        detail.setReadOnly(True)
+        detail.setFont(QFontDatabase.systemFont(QFontDatabase.FixedFont))
+        detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Maximum)
+        detail.setMaximumHeight(160)
+        detail.hide()
+
+        def toggle_details(expanded: bool) -> None:
+            toggle.setText(f"▾ {title}" if expanded else f"▸ {title}")
+            detail.setVisible(expanded)
+
+        toggle.toggled.connect(toggle_details)
+        layout.addWidget(toggle, alignment=Qt.AlignLeft)
+        layout.addWidget(detail)
+        return toggle, detail
+
+    def set_result(self, content: str, is_error: bool) -> None:
+        self.status_label.setText("失败" if is_error else "完成")
+        style = f"color: {DANGER};" if is_error else ""
+        self.status_label.setStyleSheet(style)
+        self.result_edit.setStyleSheet(style)
+        self.result_edit.setPlainText(content)
+        self.result_toggle.show()
+
+    def set_bubble_max_width(self, width: int) -> None:
+        self.frame.setMaximumWidth(max(240, int(width * 0.94)))
+
+
 class ChatView(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self._bubbles: list[MessageBubble] = []
+        self._rows: list[MessageBubble | ToolCallCard] = []
+        self._tool_cards: dict[str, deque[ToolCallCard]] = {}
         self._column_width = 720
 
 
@@ -223,15 +306,48 @@ class ChatView(QWidget):
         return page
 
     # ------------------------------------------------------------------ 消息
-    def add_message(self, message: Message) -> MessageBubble:
-        bubble = MessageBubble(message, self.column)
-        bubble.set_bubble_max_width(self._column_width)
-        self._messages_layout().insertWidget(self._messages_layout().count() - 1, bubble)
-        self._bubbles.append(bubble)
+    def add_message(self, message: Message) -> MessageBubble | None:
+        if message.role == "tool":
+            call_id = message.tool_call_id
+            if not call_id or call_id not in self._tool_cards:
+                self.add_tool_card(call_id, message.name or call_id or "工具", "")
+            self.finish_tool_card(call_id, message.content, message.is_error)
+            return None
+
+        calls = message.tool_calls if message.role == "assistant" else []
+        bubble = None
+        if not calls or message.content.strip() or message.reasoning.strip():
+            bubble = MessageBubble(message, self.column)
+            self._add_row(bubble)
+        for call in calls:
+            function = call["function"]
+            self.add_tool_card(call["id"], function["name"], function["arguments"])
+        return bubble
+
+    def add_tool_card(self, call_id: str, name: str, arguments: str) -> ToolCallCard:
+        card = ToolCallCard(name, arguments, self.column)
+        self._tool_cards.setdefault(call_id, deque()).append(card)
+        self._add_row(card)
+        return card
+
+    def finish_tool_card(self, call_id: str, content: str, is_error: bool) -> None:
+        cards = self._tool_cards.get(call_id)
+        if not cards:
+            return
+        card = cards.popleft()
+        if not cards:
+            del self._tool_cards[call_id]
+        card.set_result(content, is_error)
+        self.scroll_to_bottom()
+
+    def _add_row(self, row: MessageBubble | ToolCallCard) -> None:
+        row.set_bubble_max_width(self._column_width)
+        layout = self._messages_layout()
+        layout.insertWidget(layout.count() - 1, row)
+        self._rows.append(row)
         if self.stack.currentIndex() != 1:
             self.stack.setCurrentIndex(1)
         self.scroll_to_bottom()
-        return bubble
 
     def clear_messages(self) -> None:
         layout = self._messages_layout()
@@ -240,7 +356,8 @@ class ChatView(QWidget):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
-        self._bubbles.clear()
+        self._rows.clear()
+        self._tool_cards.clear()
         self.stack.setCurrentIndex(0)
 
     def _messages_layout(self) -> QVBoxLayout:
@@ -249,8 +366,8 @@ class ChatView(QWidget):
     def set_column_width(self, width: int) -> None:
         self._column_width = max(360, width)
         self.column.setMaximumWidth(self._column_width)
-        for bubble in self._bubbles:
-            bubble.set_bubble_max_width(self._column_width)
+        for row in self._rows:
+            row.set_bubble_max_width(self._column_width)
 
     def scroll_to_bottom(self) -> None:
         QTimer.singleShot(0, self._scroll_now)

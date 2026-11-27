@@ -27,6 +27,31 @@ def derive_title(text: str, limit: int = 24) -> str:
     return title if len(title) <= limit else title[:limit] + "…"
 
 
+def _parse_tool_calls(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    calls = []
+    for call in raw:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            continue
+        call_id = call.get("id")
+        function = call.get("function")
+        if (
+            not isinstance(call_id, str)
+            or not call_id.strip()
+            or not isinstance(function, dict)
+        ):
+            continue
+        name = function.get("name")
+        if (
+            isinstance(name, str)
+            and name.strip()
+            and isinstance(function.get("arguments"), str)
+        ):
+            calls.append(call)
+    return calls
+
+
 @dataclass
 class Message:
     id: str = field(default_factory=new_message_id)
@@ -35,6 +60,10 @@ class Message:
     reasoning: str = ""
     model: str = ""
     created_at: str = field(default_factory=now_iso)
+    tool_calls: list[dict[str, Any]] = field(default_factory=list)
+    tool_call_id: str = ""
+    name: str = ""
+    is_error: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,10 +73,16 @@ class Message:
             "reasoning": self.reasoning,
             "model": self.model,
             "created_at": self.created_at,
+            "tool_calls": self.tool_calls,
+            "tool_call_id": self.tool_call_id,
+            "name": self.name,
+            "is_error": self.is_error,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Message:
+        call_id = data.get("tool_call_id")
+        name = data.get("name")
         return cls(
             id=str(data.get("id") or new_message_id()),
             role=str(data.get("role") or "user"),
@@ -55,6 +90,10 @@ class Message:
             reasoning=str(data.get("reasoning") or ""),
             model=str(data.get("model") or ""),
             created_at=str(data.get("created_at") or now_iso()),
+            tool_calls=_parse_tool_calls(data.get("tool_calls")),
+            tool_call_id=call_id if isinstance(call_id, str) else "",
+            name=name if isinstance(name, str) else "",
+            is_error=data.get("is_error") is True,
         )
 
 
