@@ -3,7 +3,7 @@
 - 日期：2026-11-26
 - 项目：project9 / Minimalist-agent-harness
 - 前置：第一阶段（纯聊天 + 设置）已提交 `856710a`
-- 进度：T1 已完成（`275a1ef`，测试修复 `97c82ff`）；T2 已完成（`f34be22`，61 测试）；T3 已完成（`9e55f2e`，73 测试）；T4 进行中
+- 进度：T1 `275a1ef`、T2 `f34be22`、T3 `9e55f2e`、T4 `0edb608` 均已完成；当前 79 个测试通过。T4 由 Claude 主树完成（原派 codex 已撤回）。
 - 目标：接入真实 MCP 服务器，模型可自主调用工具，多步循环直到给出最终回答，全过程在 UI 可见、可停止、可持久化
 
 ## 1. 范围
@@ -191,7 +191,16 @@ T2/T3 细则在 T1 完成后再派，避免一次给太多。
 5. 断开/写错服务器配置时，应用不崩溃，设置面板显示错误，普通聊天仍可用
 6. `QT_QPA_PLATFORM=offscreen uv run pytest -q` 全过；`uvx ruff check app tests main.py` 通过
 
-## 6. 风险与待定
+## 6. 实现结果（2026-11-27）
+
+- T1 `275a1ef`：MCP 客户端（stdio / Streamable HTTP / SSE），真实 FastMCP stdio 集成测试与子进程清理验证
+- T2 `f34be22`：流式 tool_calls、Agent 多步循环、截断/步数上限/取消
+- T3 `9e55f2e`：工具字段持久化、工具卡片、主窗口接入、MCP 后台启停
+- T4 `0edb608`：MCP 真实状态、重新连接、工具确认（ask/auto）、开关热切换；由 Claude 主树完成
+- 验证：`QT_QPA_PLATFORM=offscreen uv run pytest -q` 79 passed；`uvx ruff check app tests main.py`；`uv run python -m compileall app tests main.py` 均通过
+- 未在真实模型 + 真实 MCP 服务器上做人工联调（需要用户 API Key 与服务器配置）；自动化测试覆盖协议层、循环、UI 与持久化
+
+## 7. 风险与待定
 
 - MCP Python SDK 的 stdio 子进程在 Windows 下的清理：`close()` 必须等待所有会话退出，避免僵尸进程
 - npx 启动的服务器首次运行可能下载包，连接超时需给出可读提示
