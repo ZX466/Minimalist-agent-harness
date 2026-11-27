@@ -440,6 +440,64 @@ def test_returned_tool_error_is_visible_to_the_model():
     ]
 
 
+def test_agent_denied_tool_is_not_executed_and_transcript_stays_valid():
+    call = ToolCall("deny", "fs__write", '{"path":"x"}')
+    client = FakeClient(
+        StreamOutcome("", "", [call], "tool_calls"),
+        StreamOutcome("ok", "", [], "stop"),
+    )
+    executor = FakeExecutor()
+    results = []
+
+    result = run_agent(
+        client,
+        [{"role": "user", "content": "write"}],
+        [],
+        executor,
+        callbacks=AgentCallbacks(
+            on_tool_approval=lambda _call: False,
+            on_tool_result=lambda _call, output: results.append(output),
+        ),
+    )
+
+    assert executor.calls == []
+    assert result.messages[1]["tool_calls"] == [
+        {
+            "id": "deny",
+            "type": "function",
+            "function": {"name": "fs__write", "arguments": '{"path":"x"}'},
+        }
+    ]
+    assert result.messages[2]["role"] == "tool"
+    assert "拒绝" in result.messages[2]["content"]
+    assert results and results[0].is_error
+    assert client.requests[1][0][-1] == result.messages[2]
+
+
+def test_agent_approved_tool_runs_after_callback():
+    call = ToolCall("allow", "fs__read", '{"path":"x"}')
+    client = FakeClient(
+        StreamOutcome("", "", [call], "tool_calls"),
+        StreamOutcome("done", "", [], "stop"),
+    )
+    executor = FakeExecutor(ToolResult("content"))
+    approved = []
+
+    result = run_agent(
+        client,
+        [],
+        [],
+        executor,
+        callbacks=AgentCallbacks(
+            on_tool_approval=lambda tool_call: approved.append(tool_call.name) or True
+        ),
+    )
+
+    assert approved == ["fs__read"]
+    assert executor.calls == [("fs__read", {"path": "x"}, 120.0)]
+    assert result.content == "done"
+
+
 def test_agent_worker_preserves_partial_result_when_cancelled_stream_raises():
     class InterruptedClient(FakeClient):
         def stream_with_tools(self, messages, **options):

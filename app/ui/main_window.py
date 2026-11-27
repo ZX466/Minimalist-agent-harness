@@ -92,6 +92,8 @@ class MainWindow(QMainWindow):
         self._mcp_ready = False
         self._mcp_statuses: list[ServerStatus] = []
         self._mcp_error = ""
+        self._mcp_enabled_state = self.settings.mcp_master_enabled
+        self._mcp_restart_pending = False
 
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(900, 600)
@@ -105,6 +107,13 @@ class MainWindow(QMainWindow):
             self._start_mcp()
 
     def _start_mcp(self) -> None:
+        if self._closing or self._mcp_start_worker is not None:
+            return
+        if not self.settings.mcp_master_enabled:
+            self.settings_panel.set_mcp_status([], "")
+            return
+        self._mcp_error = ""
+        self._mcp_ready = False
         manager = MCPManager()
         worker = MCPStartWorker(manager, parent=self)
         worker.completed.connect(self._on_mcp_started)
@@ -112,15 +121,19 @@ class MainWindow(QMainWindow):
         worker.finished.connect(self._on_mcp_worker_finished)
         self._mcp_manager = manager
         self._mcp_start_worker = worker
+        self.settings_panel.set_mcp_connecting()
         worker.start()
 
     def _on_mcp_started(self, statuses: list[ServerStatus]) -> None:
         self._mcp_statuses = statuses
         self._mcp_ready = True
+        self.settings_panel.set_mcp_status(statuses)
 
     def _on_mcp_start_failed(self, message: str) -> None:
         self._mcp_error = message
         self._mcp_ready = False
+        self._mcp_statuses = []
+        self.settings_panel.set_mcp_status([], message)
 
     def _on_mcp_worker_finished(self) -> None:
         worker = self.sender()
@@ -130,7 +143,56 @@ class MainWindow(QMainWindow):
             self._mcp_ready = False
         if worker is not None:
             worker.deleteLater()
-        self._resume_close()
+        if self._closing:
+            self._resume_close()
+            return
+        if self._mcp_restart_pending and self.settings.mcp_master_enabled:
+            self._mcp_restart_pending = False
+            self._start_mcp()
+            return
+        self._mcp_restart_pending = False
+        if not self.settings.mcp_master_enabled:
+            self.settings_panel.set_mcp_status([], "")
+        elif self._mcp_error:
+            self.settings_panel.set_mcp_status([], self._mcp_error)
+
+    def _stop_mcp(self) -> None:
+        self._mcp_restart_pending = False
+        self._mcp_ready = False
+        self._mcp_statuses = []
+        self._mcp_error = ""
+        if self._mcp_start_worker is not None:
+            self._mcp_start_worker.cancel()
+        elif self._mcp_manager is not None:
+            self._mcp_manager.close()
+            self._mcp_manager = None
+        self.settings_panel.set_mcp_status([], "")
+
+    def _restart_mcp(self) -> None:
+        if self._closing:
+            return
+        if not self.settings.mcp_master_enabled:
+            self._stop_mcp()
+            return
+        self._mcp_error = ""
+        if self._mcp_start_worker is not None:
+            self._mcp_restart_pending = True
+            self.settings_panel.set_mcp_connecting()
+            self._mcp_start_worker.cancel()
+            return
+        self._start_mcp()
+
+    def _on_settings_applied(self) -> None:
+        if self._closing:
+            return
+        enabled = self.settings.mcp_master_enabled
+        if enabled == self._mcp_enabled_state:
+            return
+        self._mcp_enabled_state = enabled
+        if enabled:
+            self._start_mcp()
+        else:
+            self._stop_mcp()
 
     # ------------------------------------------------------------------ 构建
     def _build_ui(self) -> None:
@@ -187,6 +249,8 @@ class MainWindow(QMainWindow):
         self.settings_panel.widths_changed.connect(self._apply_layout_widths)
         self.settings_panel.model_changed.connect(self._on_settings_model_changed)
         self.settings_panel.models_changed.connect(self._on_models_changed)
+        self.settings_panel.settings_applied.connect(self._on_settings_applied)
+        self.settings_panel.mcp_reconnect_requested.connect(self._restart_mcp)
         root.addWidget(self.settings_panel)
 
         self.sidebar.setVisible(self.settings.sidebar_visible)
@@ -387,12 +451,14 @@ class MainWindow(QMainWindow):
             executor,
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_tokens,
+            require_approval=self.settings.tool_approval == "ask",
             parent=self,
         )
         worker.delta.connect(self._on_delta)
         worker.reasoning.connect(self._on_reasoning)
         worker.tool_started.connect(self._on_tool_started)
         worker.tool_finished.connect(self._on_tool_finished)
+        worker.approval_required.connect(self._on_approval_required)
         worker.completed.connect(self._on_completed)
         worker.failed.connect(self._on_failed)
         worker.finished.connect(self._on_worker_finished)
@@ -438,6 +504,24 @@ class MainWindow(QMainWindow):
         self._tool_results.setdefault(call.id, deque()).append(
             (call.name, result.is_error)
         )
+
+    def _on_approval_required(self, call: ToolCall) -> None:
+        worker = self.worker
+        if worker is None or self._closing:
+            if worker is not None:
+                worker.resolve_approval(False)
+            return
+        arguments = call.arguments.strip()
+        if len(arguments) > 800:
+            arguments = arguments[:799] + "…"
+        answer = QMessageBox.question(
+            self,
+            "确认工具调用",
+            f"模型请求调用工具：{call.name}\n\n参数：\n{arguments}\n\n允许执行吗？",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        worker.resolve_approval(answer == QMessageBox.Yes)
 
     def _finish_tool_cards(self, message: str) -> None:
         for call_id in self._running_tool_ids:
@@ -551,6 +635,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._closing = True
+        self._mcp_restart_pending = False
         self.composer.setEnabled(False)
         # 等 finished 信号继续关窗，避免在 GUI 线程等同步请求或 MCP 握手。
         if self.worker is not None:

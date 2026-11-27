@@ -35,6 +35,7 @@ def test_settings_clamp():
         chat_width_percent=10,
         composer_width_percent=200,
         models=["m", "m", " "],
+        tool_approval="bogus",
     )
     settings.clamp()
     assert settings.temperature == 2.0
@@ -42,6 +43,11 @@ def test_settings_clamp():
     assert settings.chat_width_percent == 50
     assert settings.composer_width_percent == 100
     assert settings.models == ["m"]
+    assert settings.tool_approval == "ask"
+
+    settings.tool_approval = "auto"
+    settings.clamp()
+    assert settings.tool_approval == "auto"
 
 
 def test_settings_roundtrip(tmp_path, monkeypatch):

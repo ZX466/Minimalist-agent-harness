@@ -1,9 +1,10 @@
 import json
+import threading
 
 import pytest
 from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
 import app.ui.main_window as main_window_module
 import app.ui.settings_panel as settings_panel_module
@@ -25,17 +26,29 @@ class FakeAgentWorker(QObject):
     reasoning = Signal(str)
     tool_started = Signal(object)
     tool_finished = Signal(object, object)
+    approval_required = Signal(object)
     completed = Signal(object)
     failed = Signal(str)
     finished = Signal()
 
     def __init__(
-        self, client, messages, tools, executor, *, temperature, max_tokens, parent=None
+        self,
+        client,
+        messages,
+        tools,
+        executor,
+        *,
+        temperature,
+        max_tokens,
+        require_approval=False,
+        parent=None,
     ) -> None:
         super().__init__(parent)
         self.messages = messages
         self.tools = tools
         self.executor = executor
+        self.require_approval = require_approval
+        self.approvals: list[bool] = []
         self._cancelled = False
 
     def start(self) -> None:
@@ -51,6 +64,9 @@ class FakeAgentWorker(QObject):
 
     def cancel(self) -> None:
         self._cancelled = True
+
+    def resolve_approval(self, approved: bool) -> None:
+        self.approvals.append(approved)
 
     @property
     def cancelled(self) -> bool:
@@ -666,3 +682,164 @@ def test_mcp_start_worker_reports_errors_and_closes_the_manager(app):
 
     assert failures and "startup failed" in failures[0]
     assert manager.closed
+
+
+def test_settings_panel_mcp_status_and_tool_approval(app, monkeypatch):
+    monkeypatch.setattr(
+        settings_panel_module,
+        "load_mcp_servers",
+        lambda: [
+            {"name": "fs", "transport": "stdio"},
+            {"name": "bad", "transport": "http"},
+        ],
+    )
+    monkeypatch.setattr(
+        settings_panel_module, "save_settings", lambda *args, **kwargs: None
+    )
+    settings = Settings(mcp_master_enabled=True)
+    panel = SettingsPanel(settings, [], [])
+    try:
+        panel.set_mcp_status(
+            [
+                ServerStatus("fs", "stdio", True, 3),
+                ServerStatus("bad", "http", False, 0, "boom"),
+            ]
+        )
+        assert "已连接" in panel.mcp_status_labels["fs"].text()
+        assert "3" in panel.mcp_status_labels["fs"].text()
+        assert "失败" in panel.mcp_status_labels["bad"].text()
+        assert panel.mcp_status_labels["bad"].toolTip() == "boom"
+
+        panel.set_mcp_connecting()
+        assert "连接中" in panel.mcp_status_labels["fs"].text()
+
+        requested = []
+        panel.mcp_reconnect_requested.connect(lambda: requested.append(True))
+        panel.mcp_check_button.click()
+        assert requested == [True]
+
+        panel.tool_approval_combo.setCurrentIndex(
+            panel.tool_approval_combo.findData("auto")
+        )
+        assert settings.tool_approval == "auto"
+
+        settings.mcp_master_enabled = False
+        panel.set_mcp_status([])
+        assert panel.mcp_status_labels["fs"].text() == "未启用"
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_agent_worker_approval_waits_for_resolution(app):
+    from app.worker import AgentWorker
+
+    worker = AgentWorker(object(), [], [], object(), require_approval=True)
+    seen = []
+    worker.approval_required.connect(seen.append)
+    call = ToolCall("call", "fs__read", '{"path":"x"}')
+    result = []
+    thread = threading.Thread(
+        target=lambda: result.append(worker._request_approval(call))
+    )
+    thread.start()
+    for _ in range(50):
+        QTest.qWait(10)
+        if seen:
+            break
+    assert seen == [call]
+
+    worker.resolve_approval(True)
+    thread.join(2)
+    assert result == [True]
+
+    worker2 = AgentWorker(object(), [], [], object(), require_approval=True)
+    call2 = ToolCall("call2", "fs__write", "{}")
+    result2 = []
+    thread2 = threading.Thread(
+        target=lambda: result2.append(worker2._request_approval(call2))
+    )
+    thread2.start()
+    QTest.qWait(50)
+    worker2.cancel()
+    thread2.join(2)
+    assert result2 == [False]
+
+
+def test_main_window_mcp_toggle_and_reconnect(app, tmp_path, fake_workers, monkeypatch):
+    monkeypatch.setattr(
+        settings_panel_module,
+        "load_mcp_servers",
+        lambda: [{"name": "notes", "transport": "stdio"}],
+    )
+    settings = Settings(mcp_master_enabled=False)
+    window = MainWindow(settings, ConversationStore(tmp_path))
+    window.show()
+    try:
+        settings.mcp_master_enabled = True
+        window.settings_panel.settings_applied.emit()
+        startup = window._mcp_start_worker
+        assert startup is not None and startup.start_requested
+        startup.succeed()
+        app.processEvents()
+        assert window._mcp_ready
+        assert "已连接" in window.settings_panel.mcp_status_labels["notes"].text()
+
+        settings.mcp_master_enabled = False
+        window.settings_panel.settings_applied.emit()
+        assert startup.cancelled
+        startup.finish()
+        app.processEvents()
+        assert startup.manager.closed
+        assert window._mcp_manager is None
+        assert window.settings_panel.mcp_status_labels["notes"].text() == "未启用"
+
+        settings.mcp_master_enabled = True
+        window.settings_panel.settings_applied.emit()
+        restarted = window._mcp_start_worker
+        assert restarted is not None
+        restarted.succeed()
+        app.processEvents()
+
+        window.settings_panel.mcp_reconnect_requested.emit()
+        assert restarted.cancelled
+        restarted.finish()
+        app.processEvents()
+        replacement = window._mcp_start_worker
+        assert replacement is not None and replacement is not restarted
+    finally:
+        window.close()
+        worker = window._mcp_start_worker
+        if worker is not None:
+            worker.finish()
+        window.deleteLater()
+
+
+def test_main_window_tool_approval_policy(app, tmp_path, fake_workers, monkeypatch):
+    answers = []
+    monkeypatch.setattr(
+        main_window_module.QMessageBox,
+        "question",
+        lambda *args, **kwargs: answers.pop(0),
+    )
+    settings = Settings(mcp_master_enabled=False, tool_approval="ask")
+    window = MainWindow(settings, ConversationStore(tmp_path))
+    try:
+        window.send_message("hello")
+        worker = window.worker
+        assert worker.require_approval
+        answers.append(QMessageBox.No)
+        worker.approval_required.emit(ToolCall("c1", "fs__write", "{}"))
+        assert worker.approvals == [False]
+        worker.complete(stopped=True)
+        app.processEvents()
+
+        settings.tool_approval = "auto"
+        window.send_message("again")
+        worker = window.worker
+        assert not worker.require_approval
+        worker.complete(stopped=True)
+        app.processEvents()
+    finally:
+        window.close()
+        window.deleteLater()

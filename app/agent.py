@@ -22,6 +22,7 @@ class AgentCallbacks:
     on_reasoning: Callable[[str], None] | None = None
     on_tool_start: Callable[[ToolCall], None] | None = None
     on_tool_result: Callable[[ToolCall, ToolResult], None] | None = None
+    on_tool_approval: Callable[[ToolCall], bool] | None = None
 
 
 @dataclass
@@ -181,7 +182,21 @@ def run_agent(
             if cancel.is_set():
                 break
 
-            tool_result = _format_tool_result(_execute_tool(call, executor))
+            approved = True
+            if callbacks.on_tool_approval is not None:
+                try:
+                    approved = bool(callbacks.on_tool_approval(call))
+                except Exception:  # noqa: BLE001 - 审批异常按拒绝处理
+                    approved = False
+            if cancel.is_set():
+                break
+
+            if approved:
+                tool_result = _format_tool_result(_execute_tool(call, executor))
+            else:
+                tool_result = _format_tool_result(
+                    ToolResult("用户拒绝执行该工具", is_error=True)
+                )
             # 只登记有结果的调用，取消后的 transcript 也可以直接交给模型。
             assistant.setdefault("tool_calls", []).append(
                 {

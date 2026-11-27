@@ -50,8 +50,9 @@ class Settings:
     instruction_files: list[str] = field(default_factory=list)
     skill_files: list[str] = field(default_factory=list)
 
-    # MCP（第一阶段仅展示）
+    # MCP
     mcp_master_enabled: bool = False
+    tool_approval: str = "ask"
 
     # 生成参数
     temperature: float = 0.7
@@ -77,6 +78,8 @@ class Settings:
     def clamp(self) -> None:
         self.temperature = min(2.0, max(0.0, float(self.temperature)))
         self.max_tokens = max(0, int(self.max_tokens))
+        if self.tool_approval not in ("ask", "auto"):
+            self.tool_approval = "ask"
         self.chat_width_percent = min(100, max(50, int(self.chat_width_percent)))
         self.composer_width_percent = min(100, max(40, int(self.composer_width_percent)))
         self.instruction_files = [str(name) for name in self.instruction_files]

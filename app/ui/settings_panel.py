@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import shutil
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -25,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..config import MODEL_PRESETS, Settings, load_mcp_servers, save_settings
+from ..mcp_client import ServerStatus
 from ..worker import ModelCheckWorker, ModelsWorker
 
 
@@ -47,6 +47,7 @@ class SettingsPanel(QWidget):
     widths_changed = Signal()
     model_changed = Signal(str)
     models_changed = Signal(list)
+    mcp_reconnect_requested = Signal()
 
     def __init__(
         self,
@@ -63,6 +64,7 @@ class SettingsPanel(QWidget):
         self.skill_checks: dict[str, QCheckBox] = {}
         self._models_worker: ModelsWorker | None = None
         self._check_worker: ModelCheckWorker | None = None
+        self.mcp_status_labels: dict[str, QLabel] = {}
 
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
@@ -256,21 +258,48 @@ class SettingsPanel(QWidget):
                 row = QWidget()
                 row_layout = QHBoxLayout(row)
                 row_layout.setContentsMargins(0, 0, 0, 0)
-                row_layout.setSpacing(8)
+                row_layout.setSpacing(6)
                 name = str(server.get("name") or "未命名")
+                display = self.fontMetrics().elidedText(name, Qt.ElideMiddle, 96)
+                name_label = QLabel(display, row)
+                name_label.setToolTip(name)
+                row_layout.addWidget(name_label)
                 transport = str(server.get("transport") or server.get("type") or "stdio")
-                row_layout.addWidget(QLabel(name, row))
                 badge = QLabel(transport, row)
                 badge.setObjectName("Badge")
                 row_layout.addWidget(badge)
                 row_layout.addStretch(1)
+                status = QLabel("未启用" if not self.settings.mcp_master_enabled else "未连接", row)
+                status.setObjectName("Muted")
+                status.setToolTip("")
+                self.mcp_status_labels[name] = status
+                row_layout.addWidget(status)
                 box.addWidget(row)
 
-        self.mcp_check_button = QPushButton("检查连接")
+        self.mcp_check_button = QPushButton("重新连接")
         self.mcp_check_button.setObjectName("GhostButton")
-        self.mcp_check_button.clicked.connect(self._check_mcp)
+        self.mcp_check_button.clicked.connect(self.mcp_reconnect_requested.emit)
         box.addWidget(self.mcp_check_button)
-        box.addWidget(self._muted("第一阶段仅校验本地配置，不建立真实连接。"))
+
+        self.mcp_hint = self._muted(
+            "在 data/mcp.json 配置服务器；连接和工具调用在后台进行。"
+        )
+        box.addWidget(self.mcp_hint)
+
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(QLabel("工具确认"))
+        row.addStretch(1)
+        self.tool_approval_combo = QComboBox()
+        self.tool_approval_combo.addItem("每次询问", "ask")
+        self.tool_approval_combo.addItem("自动执行", "auto")
+        index = self.tool_approval_combo.findData(self.settings.tool_approval)
+        self.tool_approval_combo.setCurrentIndex(max(0, index))
+        self.tool_approval_combo.currentIndexChanged.connect(
+            self._on_tool_approval_changed
+        )
+        row.addWidget(self.tool_approval_combo)
+        box.addLayout(row)
 
     def _build_layout_section(self, layout: QVBoxLayout) -> None:
         box = self._section(layout, "布局")
@@ -479,7 +508,63 @@ class SettingsPanel(QWidget):
 
     def _on_mcp_master_toggled(self, checked: bool) -> None:
         self.settings.mcp_master_enabled = checked
+        if checked:
+            self.set_mcp_connecting()
+        else:
+            self.set_mcp_status([], "")
         self.schedule_save()
+
+    def _on_tool_approval_changed(self, _index: int) -> None:
+        value = self.tool_approval_combo.currentData()
+        if value in ("ask", "auto"):
+            self.settings.tool_approval = str(value)
+            self.schedule_save()
+
+    def set_mcp_connecting(self) -> None:
+        for label in self.mcp_status_labels.values():
+            label.setText("连接中…")
+            label.setStyleSheet("color: #8b8b94;")
+            label.setToolTip("")
+        self.mcp_hint.setText("正在连接 MCP 服务器…")
+
+    def set_mcp_status(self, statuses: list[ServerStatus], error: str = "") -> None:
+        by_name = {status.name: status for status in statuses}
+        if not self.settings.mcp_master_enabled:
+            for label in self.mcp_status_labels.values():
+                label.setText("未启用")
+                label.setStyleSheet("color: #8b8b94;")
+                label.setToolTip("")
+            self.mcp_hint.setText("勾选上方开关后连接 MCP 服务器。")
+            return
+
+        for name, label in self.mcp_status_labels.items():
+            status = by_name.get(name)
+            if status is None:
+                label.setText("未连接")
+                label.setStyleSheet("color: #8b8b94;")
+                label.setToolTip("")
+            elif status.connected:
+                label.setText(f"已连接 · {status.tool_count} 工具")
+                label.setStyleSheet("color: #1a7f37;")
+                label.setToolTip("")
+            elif status.error:
+                label.setText("连接失败")
+                label.setStyleSheet("color: #b42318;")
+                label.setToolTip(status.error)
+            else:
+                label.setText("未连接")
+                label.setStyleSheet("color: #8b8b94;")
+                label.setToolTip("")
+
+        if error:
+            self.mcp_hint.setText(f"MCP 连接失败：{soft_wrap(error, 160)}")
+        elif any(status.connected for status in statuses):
+            total = sum(status.tool_count for status in statuses)
+            self.mcp_hint.setText(f"MCP 已就绪，共 {total} 个工具可用。")
+        elif statuses:
+            self.mcp_hint.setText("没有可用的 MCP 服务器连接，聊天仍可使用。")
+        else:
+            self.mcp_hint.setText("没有启用的 MCP 服务器。")
 
     def _on_chat_width_changed(self, value: int) -> None:
         self.settings.chat_width_percent = value
@@ -511,33 +596,6 @@ class SettingsPanel(QWidget):
     def _on_show_reasoning_toggled(self, checked: bool) -> None:
         self.settings.show_reasoning = checked
         self.schedule_save()
-
-    def _check_mcp(self) -> None:
-        servers = load_mcp_servers()
-        if not servers:
-            QMessageBox.information(self, "MCP 配置", "data/mcp.json 中尚未配置服务器。")
-            return
-        lines: list[str] = []
-        for server in servers:
-            name = str(server.get("name") or "未命名")
-            transport = str(server.get("transport") or server.get("type") or "stdio")
-            if transport == "stdio":
-                command = server.get("command")
-                if not command:
-                    lines.append(f"{name}：缺少 command")
-                elif shutil.which(str(command)) is None:
-                    lines.append(f"{name}：找不到命令 {command}")
-                else:
-                    lines.append(f"{name}：配置有效（{command}）")
-            elif transport in ("http", "sse"):
-                lines.append(f"{name}：{'配置有效' if server.get('url') else '缺少 url'}")
-            else:
-                lines.append(f"{name}：未知 transport {transport}")
-        QMessageBox.information(
-            self,
-            "MCP 配置检查",
-            "第一阶段仅校验本地配置，不建立连接：\n\n" + "\n".join(lines),
-        )
 
     # ------------------------------------------------------------------ 保存
     def schedule_save(self) -> None:

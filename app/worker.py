@@ -10,7 +10,7 @@ import httpx
 from PySide6.QtCore import QThread, Signal
 
 from .agent import AgentCallbacks, AgentResult, ToolExecutor, run_agent
-from .llm import ChatError, OpenAICompatibleClient, fetch_models
+from .llm import ChatError, OpenAICompatibleClient, ToolCall, fetch_models
 from .mcp_client import MCPManager
 
 
@@ -73,6 +73,7 @@ class AgentWorker(QThread):
     reasoning = Signal(str)
     tool_started = Signal(object)
     tool_finished = Signal(object, object)
+    approval_required = Signal(object)
     completed = Signal(object)
     failed = Signal(str)
 
@@ -86,6 +87,7 @@ class AgentWorker(QThread):
         max_steps: int = 8,
         temperature: float = 0.7,
         max_tokens: int = 0,
+        require_approval: bool = False,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -96,10 +98,32 @@ class AgentWorker(QThread):
         self._max_steps = max_steps
         self._temperature = temperature
         self._max_tokens = max_tokens
+        self._require_approval = require_approval
+        self._approval_event = threading.Event()
+        self._approval_lock = threading.Lock()
+        self._approval_granted = False
         self._cancel = threading.Event()
 
     def cancel(self) -> None:
         self._cancel.set()
+        self.resolve_approval(False)
+
+    def resolve_approval(self, approved: bool) -> None:
+        with self._approval_lock:
+            self._approval_granted = bool(approved)
+            self._approval_event.set()
+
+    def _request_approval(self, call: ToolCall) -> bool:
+        if not self._require_approval:
+            return True
+        with self._approval_lock:
+            self._approval_granted = False
+            self._approval_event.clear()
+        self.approval_required.emit(call)
+        if not self._approval_event.wait(300):
+            return False
+        with self._approval_lock:
+            return self._approval_granted
 
     @property
     def cancelled(self) -> bool:
@@ -121,6 +145,7 @@ class AgentWorker(QThread):
                     on_reasoning=self.reasoning.emit,
                     on_tool_start=self.tool_started.emit,
                     on_tool_result=self.tool_finished.emit,
+                    on_tool_approval=self._request_approval,
                 ),
             )
         except ChatError as exc:
