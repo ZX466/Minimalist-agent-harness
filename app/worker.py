@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import threading
 import time
+from typing import Any
 
 import httpx
 from PySide6.QtCore import QThread, Signal
 
+from .agent import AgentCallbacks, AgentResult, ToolExecutor, run_agent
 from .llm import ChatError, OpenAICompatibleClient, fetch_models
 
 
@@ -63,6 +65,75 @@ class StreamWorker(QThread):
                 self.failed.emit(f"请求异常：{exc}")
             return
         self.completed.emit(text)
+
+
+class AgentWorker(QThread):
+    delta = Signal(str)
+    reasoning = Signal(str)
+    tool_started = Signal(object)
+    tool_finished = Signal(object, object)
+    completed = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self,
+        client: OpenAICompatibleClient,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        executor: ToolExecutor,
+        *,
+        max_steps: int = 8,
+        temperature: float = 0.7,
+        max_tokens: int = 0,
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self._client = client
+        self._messages = messages
+        self._tools = tools
+        self._executor = executor
+        self._max_steps = max_steps
+        self._temperature = temperature
+        self._max_tokens = max_tokens
+        self._cancel = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
+
+    def run(self) -> None:
+        try:
+            result = run_agent(
+                self._client,
+                self._messages,
+                self._tools,
+                self._executor,
+                max_steps=self._max_steps,
+                temperature=self._temperature,
+                max_tokens=self._max_tokens,
+                cancel=self._cancel,
+                callbacks=AgentCallbacks(
+                    on_text_delta=self.delta.emit,
+                    on_reasoning=self.reasoning.emit,
+                    on_tool_start=self.tool_started.emit,
+                    on_tool_result=self.tool_finished.emit,
+                ),
+            )
+        except ChatError as exc:
+            self._finish_error(str(exc))
+        except Exception as exc:  # noqa: BLE001 - 兜底避免线程静默崩溃
+            self._finish_error(f"请求异常：{exc}")
+        else:
+            self.completed.emit(result)
+
+    def _finish_error(self, message: str) -> None:
+        if self.cancelled:
+            self.completed.emit(AgentResult("", "", list(self._messages), stopped=True))
+        else:
+            self.failed.emit(message)
 
 
 class ModelsWorker(QThread):

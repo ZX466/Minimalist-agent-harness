@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -15,6 +16,21 @@ import httpx
 
 class ChatError(Exception):
     """请求失败的可展示错误。"""
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass
+class StreamOutcome:
+    content: str
+    reasoning: str
+    tool_calls: list[ToolCall]
+    finish_reason: str
 
 
 def chat_completions_url(base_url: str) -> str:
@@ -114,27 +130,84 @@ def parse_sse_line(line: str) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def iter_sse_events(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+def iter_sse_events(
+    lines: Iterable[str],
+    *,
+    cancel: threading.Event | None = None,
+) -> Iterator[dict[str, Any]]:
     for line in lines:
+        if cancel is not None and cancel.is_set():
+            break
+        prefix, _, data = line.partition(":")
+        if prefix.strip() == "data" and data.strip() == "[DONE]":
+            break
         event = parse_sse_line(line)
         if event is not None:
             yield event
 
 
-def extract_delta(event: dict[str, Any]) -> tuple[str, str]:
-    """返回 (content, reasoning)。"""
+def _choice_and_delta(event: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
     choices = event.get("choices")
-    if not isinstance(choices, list) or not choices:
-        return "", ""
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return {}, {}
     choice = choices[0]
-    if not isinstance(choice, dict):
-        return "", ""
     delta = choice.get("delta")
-    if not isinstance(delta, dict):
-        return "", ""
+    return choice, delta if isinstance(delta, dict) else {}
+
+
+def _delta_text(delta: dict[str, Any]) -> tuple[str, str]:
     content = delta.get("content") or ""
     reasoning = delta.get("reasoning_content") or delta.get("reasoning") or ""
     return str(content), str(reasoning)
+
+
+def extract_delta(event: dict[str, Any]) -> tuple[str, str]:
+    """返回 (content, reasoning)。"""
+    _, delta = _choice_and_delta(event)
+    return _delta_text(delta)
+
+
+@dataclass
+class _ToolCallParts:
+    ids: list[str] = field(default_factory=list)
+    names: list[str] = field(default_factory=list)
+    arguments: list[str] = field(default_factory=list)
+
+    def append(self, chunk: dict[str, Any]) -> None:
+        call_id = chunk.get("id")
+        if isinstance(call_id, str):
+            self.ids.append(call_id)
+        function = chunk.get("function")
+        if isinstance(function, dict):
+            for field_name, parts in (
+                ("name", self.names),
+                ("arguments", self.arguments),
+            ):
+                value = function.get(field_name)
+                if isinstance(value, str):
+                    parts.append(value)
+
+    def assemble(self, index: int) -> ToolCall:
+        return ToolCall(
+            "".join(self.ids) or f"call_{index}",
+            "".join(self.names),
+            "".join(self.arguments),
+        )
+
+
+def _collect_tool_calls(chunks: Any, pending: dict[int, _ToolCallParts]) -> None:
+    if not isinstance(chunks, list):
+        return
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        index = chunk.get("index")
+        if not isinstance(index, int) or isinstance(index, bool) or index < 0:
+            continue
+        parts = pending.get(index)
+        if parts is None:
+            pending[index] = parts = _ToolCallParts()
+        parts.append(chunk)
 
 
 class OpenAICompatibleClient:
@@ -163,6 +236,27 @@ class OpenAICompatibleClient:
         on_delta: Callable[[str], None] | None = None,
         on_reasoning: Callable[[str], None] | None = None,
     ) -> str:
+        return self.stream_with_tools(
+            messages,
+            tools=None,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            cancel=cancel,
+            on_delta=on_delta,
+            on_reasoning=on_reasoning,
+        ).content
+
+    def stream_with_tools(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+        max_tokens: int = 0,
+        cancel: threading.Event | None = None,
+        on_delta: Callable[[str], None] | None = None,
+        on_reasoning: Callable[[str], None] | None = None,
+    ) -> StreamOutcome:
         url = chat_completions_url(self.base_url)
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
         if self.api_key.strip():
@@ -176,11 +270,18 @@ class OpenAICompatibleClient:
         }
         if max_tokens > 0:
             payload["max_tokens"] = max_tokens
+        if tools:
+            payload["tools"] = tools
 
-        collected: list[str] = []
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        pending_calls: dict[int, _ToolCallParts] = {}
+        finish_reason = ""
         try:
             with (
-                httpx.Client(timeout=self._timeout, transport=self._transport) as client,
+                httpx.Client(
+                    timeout=self._timeout, transport=self._transport
+                ) as client,
                 client.stream("POST", url, headers=headers, json=payload) as response,
             ):
                 if response.status_code >= 400:
@@ -188,21 +289,33 @@ class OpenAICompatibleClient:
                     raise ChatError(
                         f"HTTP {response.status_code}: {detail or response.reason_phrase}"
                     )
-                for event in iter_sse_events(response.iter_lines()):
+                for event in iter_sse_events(response.iter_lines(), cancel=cancel):
                     if cancel is not None and cancel.is_set():
                         break
                     error = event.get("error")
                     if error:
                         raise ChatError(f"接口返回错误：{error}")
-                    content, reasoning = extract_delta(event)
-                    if reasoning and on_reasoning is not None:
-                        on_reasoning(reasoning)
+                    choice, delta = _choice_and_delta(event)
+                    content, reasoning = _delta_text(delta)
+                    if reasoning:
+                        reasoning_parts.append(reasoning)
+                        if on_reasoning is not None:
+                            on_reasoning(reasoning)
                     if content:
-                        collected.append(content)
+                        content_parts.append(content)
                         if on_delta is not None:
                             on_delta(content)
-        except ChatError:
-            raise
+                    _collect_tool_calls(delta.get("tool_calls"), pending_calls)
+                    reason = choice.get("finish_reason")
+                    if isinstance(reason, str):
+                        finish_reason = reason
+                    if cancel is not None and cancel.is_set():
+                        break
         except httpx.HTTPError as exc:
             raise ChatError(f"网络请求失败：{exc}") from exc
-        return "".join(collected)
+        return StreamOutcome(
+            "".join(content_parts),
+            "".join(reasoning_parts),
+            [parts.assemble(index) for index, parts in sorted(pending_calls.items())],
+            finish_reason,
+        )
