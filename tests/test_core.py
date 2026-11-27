@@ -58,6 +58,7 @@ def test_settings_roundtrip(tmp_path, monkeypatch):
         model="m",
         instruction_files=["a.md"],
         models=["m1", "m2"],
+        tool_approval="auto",
     )
     save_settings(settings, path)
     loaded = load_settings(path)
@@ -65,6 +66,7 @@ def test_settings_roundtrip(tmp_path, monkeypatch):
     assert loaded.model == "m"
     assert loaded.instruction_files == ["a.md"]
     assert loaded.models == ["m1", "m2"]
+    assert loaded.tool_approval == "auto"
 
 
 def test_load_settings_invalid(tmp_path, monkeypatch):
