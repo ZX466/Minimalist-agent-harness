@@ -10,10 +10,12 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from ctypes import wintypes
 from textwrap import dedent
-from threading import Event
+from threading import Event, current_thread
 from time import monotonic, sleep
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from mcp import ClientSession
 from mcp.types import (
     CallToolResult,
     EmbeddedResource,
@@ -21,6 +23,7 @@ from mcp.types import (
     ListToolsResult,
     TextContent,
     TextResourceContents,
+    Tool,
 )
 
 from app import mcp_client
@@ -308,6 +311,26 @@ def test_connection_timeout_publishes_status_before_slow_cleanup(monkeypatch):
             manager.close()
 
 
+def test_cancel_pending_interrupts_slow_tool_and_keeps_session_usable(stdio_config):
+    manager = MCPManager([stdio_config("local")])
+    try:
+        manager.start()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            slow = pool.submit(manager.call_tool, "local__slow", {}, timeout=5)
+            deadline = monotonic() + 3
+            while not manager._calls and monotonic() < deadline:
+                sleep(0.02)
+            assert manager._calls
+            manager.cancel_pending()
+            with pytest.raises(MCPError, match="已取消"):
+                slow.result(timeout=3)
+        assert manager.call_tool("local__echo", {"text": "still"}) == ToolResult(
+            "local:still"
+        )
+    finally:
+        manager.close()
+
+
 def test_loop_creation_failure_reaches_start_caller(monkeypatch):
     def fail_to_create_loop():
         raise RuntimeError("event loop unavailable")
@@ -317,3 +340,180 @@ def test_loop_creation_failure_reaches_start_caller(monkeypatch):
     mcp_client._run_loop(ready)
     with pytest.raises(RuntimeError, match="event loop unavailable"):
         ready.result(timeout=0)
+
+
+def _echo_session():
+    session = AsyncMock(spec=ClientSession)
+    session.list_tools.return_value = ListToolsResult(
+        tools=[Tool(name="echo", inputSchema={"type": "object"})]
+    )
+    session.call_tool.return_value = CallToolResult(
+        content=[TextContent(type="text", text="ok")]
+    )
+    return session
+
+
+@pytest.mark.parametrize(
+    "block_loop", [False, True], ids=["async-cleanup", "blocked-loop"]
+)
+def test_close_bounds_stalled_cleanup_and_isolates_restart(monkeypatch, block_loop):
+    cleanup_started = Event()
+    release_cleanup = Event()
+    new_session_closed = Event()
+    owners = []
+
+    @asynccontextmanager
+    async def transport():
+        old_session = not owners
+        owners.append(current_thread())
+        try:
+            yield _echo_session()
+        finally:
+            if old_session:
+                cleanup_started.set()
+                if block_loop:
+                    release_cleanup.wait()
+                else:
+                    while not release_cleanup.is_set():
+                        await asyncio.sleep(0.01)
+            else:
+                new_session_closed.set()
+
+    async def open_session(stack, *_):
+        return await stack.enter_async_context(transport())
+
+    monkeypatch.setattr(mcp_client, "_open_session", open_session)
+    if block_loop:
+        monkeypatch.setattr(mcp_client, "_CLOSE_TIMEOUT", 0.15)
+        monkeypatch.setattr(mcp_client, "_JOIN_TIMEOUT", 0.15)
+    manager = MCPManager([{"name": "local"}])
+    manager.start()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        closing = pool.submit(manager.close)
+        try:
+            assert cleanup_started.wait(timeout=2)
+            with pytest.raises(MCPError, match="清理超时") as exc:
+                closing.result(timeout=6)
+            if block_loop:
+                assert "线程退出超时" in str(exc.value)
+            else:
+                assert not owners[0].is_alive()
+            assert manager._runtime is None
+            assert manager.list_tools() == manager.server_status() == []
+            manager.close()
+
+            pool.submit(manager.start).result(timeout=2)
+            release_cleanup.set()
+            owners[0].join(timeout=2)
+            assert not owners[0].is_alive()
+            assert manager.call_tool("local__echo", {}, timeout=1) == ToolResult("ok")
+        finally:
+            release_cleanup.set()
+            manager.close()
+    assert new_session_closed.is_set()
+
+
+def test_close_can_interrupt_a_stalled_startup(monkeypatch):
+    initializing = Event()
+    release = Event()
+    owners = []
+
+    async def open_session(*_):
+        owners.append(current_thread())
+        initializing.set()
+        release.wait()
+        return _echo_session()
+
+    monkeypatch.setattr(mcp_client, "_open_session", open_session)
+    monkeypatch.setattr(mcp_client, "_CLOSE_TIMEOUT", 0.15)
+    monkeypatch.setattr(mcp_client, "_JOIN_TIMEOUT", 0.15)
+    manager = MCPManager([{"name": "starting"}])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        starting = pool.submit(manager.start)
+        try:
+            assert initializing.wait(timeout=2)
+            closing = pool.submit(manager.close)
+            with pytest.raises(MCPError, match="超时"):
+                closing.result(timeout=2)
+            starting.result(timeout=1)
+            assert manager._runtime is None and manager.list_tools() == []
+        finally:
+            release.set()
+            manager.close()
+    owners[0].join(timeout=2)
+    assert not owners[0].is_alive()
+
+
+@pytest.mark.parametrize("queued", [True, False], ids=["queued", "executing"])
+def test_worker_cancel_finishes_as_stopped_before_event_loop_resumes(
+    monkeypatch, queued
+):
+    from PySide6.QtCore import Qt
+
+    from app.llm import StreamOutcome, ToolCall
+    from app.worker import AgentWorker
+
+    session = _echo_session()
+    loop_ready = Future()
+
+    async def open_session(*_):
+        loop_ready.set_result(asyncio.get_running_loop())
+        return session
+
+    monkeypatch.setattr(mcp_client, "_open_session", open_session)
+    manager = MCPManager([{"name": "local"}])
+    manager.start()
+    blocked, release, submitted = Event(), Event(), Event()
+
+    def block_loop():
+        blocked.set()
+        release.wait()
+
+    async def call_tool(name, arguments):
+        if not arguments:
+            block_loop()
+            await asyncio.Event().wait()
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    session.call_tool.side_effect = call_tool
+    submit = asyncio.run_coroutine_threadsafe
+
+    def observe_submission(coro, loop):
+        future = submit(coro, loop)
+        submitted.set()
+        return future
+
+    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", observe_submission)
+    client = Mock()
+    client.stream_with_tools.side_effect = [
+        StreamOutcome(
+            "",
+            "",
+            [ToolCall("id", "local__echo", "{}")],
+            "tool_calls",
+        )
+    ]
+    worker = AgentWorker(client, [], [], manager)
+    completed, failures = [], []
+    worker.completed.connect(completed.append, Qt.DirectConnection)
+    worker.failed.connect(failures.append, Qt.DirectConnection)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            if queued:
+                loop_ready.result().call_soon_threadsafe(block_loop)
+            running = pool.submit(worker.run)
+            assert submitted.wait(timeout=2)
+            assert blocked.wait(timeout=2)
+            worker.cancel()
+            running.result(timeout=1)
+            assert failures == [] and len(completed) == 1 and completed[0].stopped
+            release.set()
+            assert manager.call_tool(
+                "local__echo", {"after": True}, timeout=2
+            ) == ToolResult("ok")
+            assert session.call_tool.await_count == (1 if queued else 2)
+            session.call_tool.assert_awaited_with("echo", {"after": True})
+        finally:
+            release.set()
+            manager.close()

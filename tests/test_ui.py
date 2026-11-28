@@ -6,6 +6,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 
+import app.ui.chat_view as chat_view_module
 import app.ui.main_window as main_window_module
 import app.ui.settings_panel as settings_panel_module
 from app.agent import AgentResult
@@ -14,9 +15,11 @@ from app.llm import ToolCall
 from app.mcp_client import MCPTool, ServerStatus, ToolResult
 from app.models import Conversation, Message
 from app.storage import ConversationStore
+from app.ui.approval_dialog import ToolApprovalDialog
 from app.ui.chat_view import ChatView, MessageBubble, ToolCallCard
 from app.ui.composer import Composer
 from app.ui.main_window import MainWindow
+from app.ui.mcp_dialog import MCPDialog
 from app.ui.settings_panel import SettingsPanel, soft_wrap
 from app.ui.theme import QSS
 
@@ -41,6 +44,7 @@ class FakeAgentWorker(QObject):
         temperature,
         max_tokens,
         require_approval=False,
+        tool_permissions=None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -48,6 +52,7 @@ class FakeAgentWorker(QObject):
         self.tools = tools
         self.executor = executor
         self.require_approval = require_approval
+        self.tool_permissions = tool_permissions or {}
         self.approvals: list[bool] = []
         self._cancelled = False
 
@@ -161,6 +166,26 @@ def test_chat_view_add_message(app):
     assert view.stack.currentIndex() == 1
     view.clear_messages()
     assert view.stack.currentIndex() == 0
+
+
+def test_chat_view_coalesces_scroll_requests(app, monkeypatch):
+    view = ChatView()
+    scheduled = []
+    monkeypatch.setattr(
+        chat_view_module.QTimer,
+        "singleShot",
+        staticmethod(lambda ms, callback: scheduled.append(callback)),
+    )
+    try:
+        view.scroll_to_bottom()
+        view.scroll_to_bottom()
+        assert len(scheduled) == 1
+
+        scheduled[0]()
+        view.scroll_to_bottom()
+        assert len(scheduled) == 2
+    finally:
+        view.deleteLater()
 
 
 def test_chat_view_tool_card_expands_and_clears(app):
@@ -335,6 +360,130 @@ def test_status_label_does_not_widen_panel(app):
         panel.deleteLater()
 
 
+def test_mcp_row_does_not_widen_panel(app, monkeypatch):
+    long_name = "a-very-long-server-name-that-must-elide"
+    monkeypatch.setattr(
+        settings_panel_module,
+        "load_mcp_servers",
+        lambda: [{"name": long_name, "transport": "http"}],
+    )
+    panel = SettingsPanel(Settings(mcp_master_enabled=True), [], [])
+    try:
+        panel.resize(320, 600)
+        panel.show()
+        panel.set_mcp_status(
+            [ServerStatus(long_name, "http", True, 1234)]
+        )
+        QApplication.processEvents()
+        container = panel.findChild(QWidget, "SettingsContainer")
+        assert container is not None
+        assert container.width() <= panel.width()
+        row = panel.mcp_status_labels[long_name].parentWidget()
+        assert row.sizeHint().width() <= container.width() - 32
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_refreshes_prompt_file_checks(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    settings = Settings(instruction_files=["old.md"])
+    panel = SettingsPanel(settings, [("old.md", 10)], [])
+    requested = []
+    opened = []
+    panel.prompt_files_refresh_requested.connect(lambda: requested.append(True))
+    panel.prompt_folder_requested.connect(opened.append)
+    try:
+        panel.instruction_refresh_button.click()
+        assert requested == [True]
+        panel.instruction_open_button.click()
+        panel.skill_open_button.click()
+        assert opened == ["instructions", "skills"]
+        assert "data\\instructions" in panel.instructions_source_label.text().replace(
+            "/", "\\"
+        )
+        assert "data\\skills" in panel.skills_source_label.text().replace("/", "\\")
+
+        panel.set_prompt_files(
+            [("old.md", 10), ("new.md", 20)],
+            [("skill.md", 30)],
+        )
+
+        assert set(panel.instruction_checks) == {"old.md", "new.md"}
+        assert panel.instruction_checks["old.md"].isChecked()
+        assert not panel.instruction_checks["new.md"].isChecked()
+        assert set(panel.skill_checks) == {"skill.md"}
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_prompt_file_toggle_schedules_save(app, monkeypatch):
+    saved = []
+    monkeypatch.setattr(
+        settings_panel_module,
+        "save_settings",
+        lambda settings: saved.append(settings.instruction_files.copy()),
+    )
+    settings = Settings(instruction_files=[], skill_files=["b.md"])
+    panel = SettingsPanel(settings, [("a.md", 10)], [("b.md", 20)])
+    try:
+        panel.instruction_checks["a.md"].setChecked(True)
+        panel.skill_checks["b.md"].setChecked(False)
+        assert settings.instruction_files == ["a.md"]
+        assert settings.skill_files == []
+        assert panel._save_timer.isActive()
+        panel.flush()
+        assert saved == [["a.md"]]
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_workspace_picker(app, tmp_path, monkeypatch):
+    class FakeFileDialog:
+        @staticmethod
+        def getExistingDirectory(*args, **kwargs):
+            return str(tmp_path)
+
+    monkeypatch.setattr(settings_panel_module, "QFileDialog", FakeFileDialog)
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    settings = Settings()
+    panel = SettingsPanel(settings, [], [])
+    try:
+        assert panel.workspace_label.text() == "未选择"
+        assert not panel.workspace_open_button.isEnabled()
+        assert not panel.workspace_clear_button.isEnabled()
+
+        panel.workspace_choose_button.click()
+        assert settings.workspace_dir == str(tmp_path)
+        assert panel.workspace_label.toolTip() == str(tmp_path)
+        assert panel.workspace_open_button.isEnabled()
+        assert panel.workspace_clear_button.isEnabled()
+
+        panel.workspace_clear_button.click()
+        assert settings.workspace_dir == ""
+        assert panel.workspace_label.text() == "未选择"
+        assert not panel.workspace_open_button.isEnabled()
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_requests_prompt_refresh_when_shown(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    panel = SettingsPanel(Settings(), [], [])
+    requested = []
+    panel.prompt_files_refresh_requested.connect(lambda: requested.append(True))
+    try:
+        panel.show()
+        app.processEvents()
+        assert requested
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
 def test_settings_panel_fetch_models(app, monkeypatch):
     monkeypatch.setattr(settings_panel_module, "ModelsWorker", FakeModelsWorker)
     monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
@@ -364,6 +513,7 @@ def test_send_message_streams_to_disk(app, tmp_path, fake_workers):
         assert list(tmp_path.glob("*.json")) == []
         worker = window.worker
         assert worker.tools == []
+        assert "当前没有可用的工具" in worker.messages[0]["content"]
         worker.reasoning.emit("思考中")
         worker.delta.emit("你好")
         worker.delta.emit("，世界")
@@ -684,6 +834,245 @@ def test_mcp_start_worker_reports_errors_and_closes_the_manager(app):
     assert manager.closed
 
 
+def test_mcp_dialog_builds_stdio_and_http_configs(app):
+    dialog = MCPDialog()
+    try:
+        dialog.name_input.setText(" fs ")
+        dialog.command_input.setText("npx")
+        dialog.args_input.setText("-y 'server package'")
+        dialog.env_edit.setPlainText("TOKEN=abc\nDEBUG=1")
+        assert dialog.config() == {
+            "name": "fs",
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["-y", "server package"],
+            "env": {"TOKEN": "abc", "DEBUG": "1"},
+            "enabled": True,
+        }
+
+        dialog.transport_combo.setCurrentText("http")
+        dialog.url_input.setText("https://example.com/mcp")
+        dialog.headers_edit.setPlainText("Authorization=Bearer abc")
+        assert dialog.config() == {
+            "name": "fs",
+            "transport": "http",
+            "url": "https://example.com/mcp",
+            "headers": {"Authorization": "Bearer abc"},
+            "enabled": True,
+        }
+    finally:
+        dialog.deleteLater()
+
+
+def test_mcp_dialog_rejects_invalid_config_without_closing(app):
+    from PySide6.QtWidgets import QDialog
+
+    dialog = MCPDialog()
+    try:
+        dialog.name_input.setText("fs")
+        dialog.command_input.setText("")
+        dialog.accept()
+        assert dialog.result() != QDialog.Accepted
+        assert "命令" in dialog.error_label.text()
+    finally:
+        dialog.deleteLater()
+
+
+def test_mcp_dialog_preserves_disabled_state_when_editing(app):
+    dialog = MCPDialog(
+        {"name": "fs", "transport": "stdio", "command": "npx", "enabled": False}
+    )
+    try:
+        assert dialog.config()["enabled"] is False
+    finally:
+        dialog.deleteLater()
+
+
+def test_mcp_dialog_json_mode_accepts_single_server_and_wrapper(app):
+    from PySide6.QtWidgets import QDialog
+
+    dialog = MCPDialog()
+    try:
+        dialog.mode_tabs.setCurrentIndex(1)
+        dialog.json_edit.setPlainText(
+            json.dumps(
+                {
+                    "name": "fs",
+                    "transport": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "server"],
+                    "cwd": "/workspace",
+                }
+            )
+        )
+        assert dialog.config() == {
+            "name": "fs",
+            "transport": "stdio",
+            "command": "npx",
+            "args": ["-y", "server"],
+            "cwd": "/workspace",
+            "enabled": True,
+        }
+        dialog.accept()
+        assert dialog.result() == QDialog.Accepted
+
+        dialog.json_edit.setPlainText(
+            json.dumps(
+                {
+                    "servers": [
+                        {
+                            "name": "web",
+                            "transport": "http",
+                            "url": "https://example.com/mcp",
+                        }
+                    ]
+                }
+            )
+        )
+        assert dialog.config()["name"] == "web"
+    finally:
+        dialog.deleteLater()
+
+
+def test_mcp_dialog_json_mode_stays_in_sync_with_form(app):
+    dialog = MCPDialog()
+    try:
+        dialog.name_input.setText("fs")
+        dialog.command_input.setText("npx")
+        dialog.args_input.setText("-y server")
+        dialog.mode_tabs.setCurrentIndex(1)
+        shown = json.loads(dialog.json_edit.toPlainText())
+        assert shown["name"] == "fs"
+        assert shown["command"] == "npx"
+        assert shown["args"] == ["-y", "server"]
+
+        shown["name"] = "renamed"
+        shown["command"] = "uvx"
+        dialog.json_edit.setPlainText(json.dumps(shown))
+        dialog.mode_tabs.setCurrentIndex(0)
+        assert dialog.name_input.text() == "renamed"
+        assert dialog.command_input.text() == "uvx"
+        assert dialog.config()["name"] == "renamed"
+    finally:
+        dialog.deleteLater()
+
+
+def test_mcp_dialog_json_mode_rejects_invalid_json(app):
+    from PySide6.QtWidgets import QDialog
+
+    dialog = MCPDialog()
+    try:
+        dialog.mode_tabs.setCurrentIndex(1)
+        dialog.json_edit.setPlainText("{")
+        dialog.accept()
+        assert dialog.result() != QDialog.Accepted
+        assert "JSON" in dialog.error_label.text()
+    finally:
+        dialog.deleteLater()
+
+
+def test_settings_panel_mcp_crud(app, monkeypatch):
+    saved = []
+    monkeypatch.setattr(settings_panel_module, "load_mcp_servers", lambda: [])
+    monkeypatch.setattr(
+        settings_panel_module,
+        "save_mcp_servers",
+        lambda servers: saved.append([dict(item) for item in servers]),
+    )
+    panel = SettingsPanel(Settings(), [], [])
+    changed = []
+    panel.mcp_config_changed.connect(lambda: changed.append(True))
+    try:
+        assert panel.add_mcp_server(
+            {"name": "fs", "transport": "stdio", "command": "npx"}
+        ) == ""
+        assert "已存在" in panel.add_mcp_server(
+            {"name": "fs", "transport": "stdio", "command": "npx"}
+        )
+        assert panel.add_mcp_server({"name": "web", "transport": "http"}) != ""
+        assert set(panel.mcp_status_labels) == {"fs"}
+        assert changed == [True]
+
+        assert panel.update_mcp_server(
+            "fs", {"name": "files", "transport": "stdio", "command": "node"}
+        ) == ""
+        assert set(panel.mcp_status_labels) == {"files"}
+        assert saved[-1][0]["name"] == "files"
+
+        panel.mcp_server_enabled_checks["files"].setChecked(False)
+        assert saved[-1][0]["enabled"] is False
+
+        panel.remove_mcp_server("files")
+        assert panel.mcp_status_labels == {}
+        assert saved[-1] == []
+        assert panel.mcp_servers == []
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_mcp_enabled_rolls_back_when_save_fails(app, monkeypatch):
+    original = {"name": "notes", "transport": "stdio", "command": "npx"}
+    monkeypatch.setattr(
+        settings_panel_module,
+        "load_mcp_servers",
+        lambda: [dict(original)],
+    )
+    panel = SettingsPanel(Settings(), [], [])
+    changed = []
+    panel.mcp_config_changed.connect(lambda: changed.append(True))
+    panel._save_mcp_servers = lambda: False
+    try:
+        checkbox = panel.mcp_server_enabled_checks["notes"]
+        assert checkbox.isChecked()
+
+        checkbox.setChecked(False)
+
+        assert panel.mcp_servers[0] == original
+        assert checkbox.isChecked()
+        assert changed == []
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_tool_policy_combo_updates_settings(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *args, **kwargs: None)
+    settings = Settings(tool_approval="auto")
+    panel = SettingsPanel(settings, [], [])
+    try:
+        panel.set_available_tools(
+            [MCPTool("notes__find", "notes", "find", "Find", {"type": "object"})]
+        )
+        combo = panel.tool_policy_combos["notes__find"]
+        assert combo.currentData() == "allow"
+        combo.setCurrentIndex(combo.findData("deny"))
+        assert settings.tool_permissions == {"notes__find": "deny"}
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_tool_approval_switch_refreshes_default_policy(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *args, **kwargs: None)
+    settings = Settings(tool_approval="ask")
+    panel = SettingsPanel(settings, [], [])
+    try:
+        panel.set_available_tools(
+            [MCPTool("notes__find", "notes", "find", "Find", {"type": "object"})]
+        )
+        assert panel.tool_policy_combos["notes__find"].currentData() == "ask"
+
+        panel.tool_approval_combo.setCurrentIndex(
+            panel.tool_approval_combo.findData("auto")
+        )
+
+        assert panel.tool_policy_combos["notes__find"].currentData() == "allow"
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
 def test_settings_panel_mcp_status_and_tool_approval(app, monkeypatch):
     monkeypatch.setattr(
         settings_panel_module,
@@ -731,6 +1120,81 @@ def test_settings_panel_mcp_status_and_tool_approval(app, monkeypatch):
         panel.deleteLater()
 
 
+def test_approval_dialog_shows_full_arguments_and_defaults_to_reject(app):
+    arguments = '{"path":"x","content":"' + "a" * 2000 + '"}'
+    dialog = ToolApprovalDialog(ToolCall("call", "fs__write", arguments), "fs")
+    try:
+        assert dialog.arguments_edit.toPlainText() == arguments
+        assert dialog.approved is False
+        assert dialog.reject_button.isDefault()
+        dialog.approve()
+        assert dialog.approved is True
+    finally:
+        dialog.deleteLater()
+
+
+def test_agent_worker_policy_deny_does_not_emit_approval(app):
+    from app.worker import AgentWorker
+
+    worker = AgentWorker(
+        object(),
+        [],
+        [],
+        object(),
+        tool_permissions={"fs__write": "deny"},
+    )
+    seen = []
+    worker.approval_required.connect(seen.append)
+    assert worker._request_approval(ToolCall("c", "fs__write", "{}")) is False
+    assert seen == []
+
+
+def test_agent_worker_policy_allow_bypasses_approval(app):
+    from app.worker import AgentWorker
+
+    worker = AgentWorker(
+        object(),
+        [],
+        [],
+        object(),
+        require_approval=True,
+        tool_permissions={"fs__read": "allow"},
+    )
+    seen = []
+    worker.approval_required.connect(seen.append)
+    assert worker._request_approval(ToolCall("c", "fs__read", "{}")) is True
+    assert seen == []
+
+
+def test_agent_worker_policy_ask_overrides_auto_mode(app):
+    from app.worker import AgentWorker
+
+    worker = AgentWorker(
+        object(),
+        [],
+        [],
+        object(),
+        require_approval=False,
+        tool_permissions={"fs__read": "ask"},
+    )
+    seen = []
+    worker.approval_required.connect(seen.append)
+    call = ToolCall("c", "fs__read", "{}")
+    result = []
+    thread = threading.Thread(
+        target=lambda: result.append(worker._request_approval(call))
+    )
+    thread.start()
+    for _ in range(50):
+        QTest.qWait(10)
+        if seen:
+            break
+    assert seen == [call]
+    worker.resolve_approval(True)
+    thread.join(2)
+    assert result == [True]
+
+
 def test_agent_worker_approval_waits_for_resolution(app):
     from app.worker import AgentWorker
 
@@ -764,6 +1228,25 @@ def test_agent_worker_approval_waits_for_resolution(app):
     worker2.cancel()
     thread2.join(2)
     assert result2 == [False]
+
+
+def test_agent_worker_cancel_interrupts_pending_tool(app):
+    from app.worker import AgentWorker
+
+    class Executor:
+        called = False
+
+        def call_tool(self, name, arguments, *, timeout=120.0):
+            raise AssertionError("not used")
+
+        def cancel_pending(self):
+            self.called = True
+
+    executor = Executor()
+    worker = AgentWorker(object(), [], [], executor, require_approval=True)
+    worker.cancel()
+    assert worker.cancelled
+    assert executor.called
 
 
 def test_main_window_mcp_toggle_and_reconnect(app, tmp_path, fake_workers, monkeypatch):
@@ -815,22 +1298,101 @@ def test_main_window_mcp_toggle_and_reconnect(app, tmp_path, fake_workers, monke
         window.deleteLater()
 
 
-def test_main_window_tool_approval_policy(app, tmp_path, fake_workers, monkeypatch):
-    answers = []
+def test_main_window_hides_denied_tools_and_passes_tool_policies(
+    app, tmp_path, fake_workers, monkeypatch
+):
     monkeypatch.setattr(
-        main_window_module.QMessageBox,
-        "question",
-        lambda *args, **kwargs: answers.pop(0),
+        settings_panel_module,
+        "load_mcp_servers",
+        lambda: [{"name": "notes", "transport": "stdio"}],
     )
+    settings = Settings(
+        mcp_master_enabled=True,
+        tool_approval="ask",
+        tool_permissions={"notes__find": "deny"},
+    )
+    window = MainWindow(settings, ConversationStore(tmp_path))
+    startup = window._mcp_start_worker
+    try:
+        startup.succeed()
+        app.processEvents()
+        assert "notes__find" in window.settings_panel.tool_policy_combos
+
+        window.send_message("hello")
+        worker = window.worker
+        assert worker.tools == []
+        assert worker.tool_permissions == {"notes__find": "deny"}
+        worker.complete(stopped=True)
+        app.processEvents()
+    finally:
+        window.close()
+        startup.finish()
+        app.processEvents()
+        window.deleteLater()
+
+
+def test_main_window_defers_mcp_reload_until_generation_finishes(
+    app, tmp_path, fake_workers, monkeypatch
+):
+    monkeypatch.setattr(
+        settings_panel_module,
+        "load_mcp_servers",
+        lambda: [{"name": "notes", "transport": "stdio"}],
+    )
+    window = MainWindow(
+        Settings(mcp_master_enabled=True), ConversationStore(tmp_path)
+    )
+    startup = window._mcp_start_worker
+    try:
+        startup.succeed()
+        app.processEvents()
+        window.send_message("hello")
+        worker = window.worker
+
+        window.settings_panel.mcp_config_changed.emit()
+        assert window._mcp_reload_on_idle
+        assert not startup.cancelled
+
+        worker.complete(stopped=True)
+        app.processEvents()
+        assert not window._mcp_reload_on_idle
+        assert startup.cancelled
+        startup.finish()
+        app.processEvents()
+        replacement = window._mcp_start_worker
+        assert replacement is not None and replacement is not startup
+    finally:
+        window.close()
+        worker = window._mcp_start_worker
+        if worker is not None:
+            worker.finish()
+        window.deleteLater()
+
+
+def test_main_window_tool_approval_policy(app, tmp_path, fake_workers, monkeypatch):
+    seen_dialogs = []
+
+    class FakeDialog:
+        def __init__(self, call, server="", parent=None):
+            self.call = call
+            self.server = server
+            self.approved = False
+            seen_dialogs.append(self)
+
+        def exec(self):
+            return 0
+
+    monkeypatch.setattr(main_window_module, "ToolApprovalDialog", FakeDialog)
     settings = Settings(mcp_master_enabled=False, tool_approval="ask")
     window = MainWindow(settings, ConversationStore(tmp_path))
     try:
         window.send_message("hello")
         worker = window.worker
         assert worker.require_approval
-        answers.append(QMessageBox.No)
-        worker.approval_required.emit(ToolCall("c1", "fs__write", "{}"))
+        call = ToolCall("c1", "fs__write", "{}")
+        worker.approval_required.emit(call)
         assert worker.approvals == [False]
+        assert seen_dialogs[-1].call is call
         worker.complete(stopped=True)
         app.processEvents()
 
@@ -843,3 +1405,90 @@ def test_main_window_tool_approval_policy(app, tmp_path, fake_workers, monkeypat
     finally:
         window.close()
         window.deleteLater()
+
+
+def test_settings_panel_groups_tools_by_server(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *args, **kwargs: None)
+    settings = Settings(tool_approval="ask")
+    panel = SettingsPanel(settings, [], [])
+    try:
+        panel.set_available_tools(
+            [
+                MCPTool("notes__find", "notes", "find", "Find", {"type": "object"}),
+                MCPTool("fs__read", "fs", "read", "Read", {"type": "object"}),
+                MCPTool("notes__list", "notes", "list", "List", {"type": "object"}),
+            ]
+        )
+
+        assert list(panel.tool_group_buttons) == ["fs", "notes"]
+        assert "notes" in panel.tool_group_buttons["notes"].text()
+        assert "2" in panel.tool_group_buttons["notes"].text()
+        assert panel.tool_policy_combos["notes__find"].parent() is not None
+        assert panel.tool_policy_combos["fs__read"].parent() is not None
+
+        panel.tool_group_buttons["notes"].setChecked(False)
+        assert panel.tool_group_boxes["notes"].isHidden()
+        panel.tool_group_buttons["notes"].setChecked(True)
+        assert not panel.tool_group_boxes["notes"].isHidden()
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_reasoning_mode_combo_updates_settings(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *args, **kwargs: None)
+    settings = Settings(reasoning_mode="collapsed")
+    panel = SettingsPanel(settings, [], [])
+    try:
+        combo = panel.reasoning_mode_combo
+        assert combo.currentData() == "collapsed"
+        combo.setCurrentIndex(combo.findData("hidden"))
+        assert settings.reasoning_mode == "hidden"
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_message_bubble_reasoning_modes(app):
+    message = Message(role="assistant", content="answer", reasoning="thinking")
+
+    hidden = MessageBubble(message, reasoning_mode="hidden")
+    assert hidden.reasoning_toggle.isHidden()
+    assert hidden.reasoning_box.isHidden()
+
+    collapsed = MessageBubble(message, reasoning_mode="collapsed")
+    assert not collapsed.reasoning_toggle.isHidden()
+    assert collapsed.reasoning_box.isHidden()
+
+    expanded = MessageBubble(message, reasoning_mode="expanded")
+    assert not expanded.reasoning_toggle.isHidden()
+    assert not expanded.reasoning_box.isHidden()
+
+
+def test_chat_view_updates_reasoning_mode_for_existing_messages(app):
+    view = ChatView()
+    bubble = view.add_message(
+        Message(role="assistant", content="answer", reasoning="thinking")
+    )
+    assert bubble is not None
+    assert bubble.reasoning_box.isHidden()
+
+    view.set_reasoning_mode("expanded")
+    assert not bubble.reasoning_box.isHidden()
+
+    view.set_reasoning_mode("hidden")
+    assert bubble.reasoning_toggle.isHidden()
+    assert bubble.reasoning_box.isHidden()
+
+
+def test_streaming_reasoning_respects_collapsed_and_expanded(app):
+    collapsed = MessageBubble(Message(role="assistant"))
+    collapsed.start_streaming("collapsed")
+    collapsed.append_reasoning("thinking")
+    assert not collapsed.reasoning_toggle.isHidden()
+    assert collapsed.reasoning_box.isHidden()
+
+    expanded = MessageBubble(Message(role="assistant"))
+    expanded.start_streaming("expanded")
+    expanded.append_reasoning("thinking")
+    assert not expanded.reasoning_box.isHidden()

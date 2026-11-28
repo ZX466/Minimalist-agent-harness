@@ -12,6 +12,7 @@ from PySide6.QtCore import QThread, Signal
 from .agent import AgentCallbacks, AgentResult, ToolExecutor, run_agent
 from .llm import ChatError, OpenAICompatibleClient, ToolCall, fetch_models
 from .mcp_client import MCPManager
+from .permissions import resolve_tool_policy
 
 
 class StreamWorker(QThread):
@@ -88,6 +89,7 @@ class AgentWorker(QThread):
         temperature: float = 0.7,
         max_tokens: int = 0,
         require_approval: bool = False,
+        tool_permissions: dict[str, str] | None = None,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -99,6 +101,7 @@ class AgentWorker(QThread):
         self._temperature = temperature
         self._max_tokens = max_tokens
         self._require_approval = require_approval
+        self._tool_permissions = dict(tool_permissions or {})
         self._approval_event = threading.Event()
         self._approval_lock = threading.Lock()
         self._approval_granted = False
@@ -107,6 +110,9 @@ class AgentWorker(QThread):
     def cancel(self) -> None:
         self._cancel.set()
         self.resolve_approval(False)
+        cancel_pending = getattr(self._executor, "cancel_pending", None)
+        if callable(cancel_pending):
+            cancel_pending()
 
     def resolve_approval(self, approved: bool) -> None:
         with self._approval_lock:
@@ -114,9 +120,18 @@ class AgentWorker(QThread):
             self._approval_event.set()
 
     def _request_approval(self, call: ToolCall) -> bool:
-        if not self._require_approval:
+        policy = resolve_tool_policy(
+            call.name,
+            self._tool_permissions,
+            "ask" if self._require_approval else "allow",
+        )
+        if policy == "allow":
             return True
+        if policy == "deny":
+            return False
         with self._approval_lock:
+            if self._cancel.is_set():
+                return False
             self._approval_granted = False
             self._approval_event.clear()
         self.approval_required.emit(call)

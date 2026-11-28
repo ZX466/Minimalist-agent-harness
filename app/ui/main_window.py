@@ -7,8 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QTimer
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import QTimer, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
@@ -33,9 +33,11 @@ from ..config import (
 from ..llm import OpenAICompatibleClient, ToolCall
 from ..mcp_client import MCPManager, ServerStatus, ToolResult
 from ..models import Conversation, Message, derive_title
+from ..permissions import resolve_tool_policy
 from ..prompt import build_chat_messages
 from ..storage import ConversationStore
 from ..worker import AgentWorker, MCPStartWorker
+from .approval_dialog import ToolApprovalDialog
 from .chat_view import ChatView, MessageBubble
 from .composer import Composer
 from .settings_panel import SettingsPanel
@@ -94,6 +96,7 @@ class MainWindow(QMainWindow):
         self._mcp_error = ""
         self._mcp_enabled_state = self.settings.mcp_master_enabled
         self._mcp_restart_pending = False
+        self._mcp_reload_on_idle = False
 
         self.setWindowTitle(APP_NAME)
         self.setMinimumSize(900, 600)
@@ -128,12 +131,17 @@ class MainWindow(QMainWindow):
         self._mcp_statuses = statuses
         self._mcp_ready = True
         self.settings_panel.set_mcp_status(statuses)
+        manager = self._mcp_manager
+        self.settings_panel.set_available_tools(
+            manager.list_tools() if manager is not None else []
+        )
 
     def _on_mcp_start_failed(self, message: str) -> None:
         self._mcp_error = message
         self._mcp_ready = False
         self._mcp_statuses = []
         self.settings_panel.set_mcp_status([], message)
+        self.settings_panel.set_available_tools([])
 
     def _on_mcp_worker_finished(self) -> None:
         worker = self.sender()
@@ -182,9 +190,28 @@ class MainWindow(QMainWindow):
             return
         self._start_mcp()
 
+    def _on_mcp_config_changed(self) -> None:
+        if self._closing:
+            return
+        self.settings_panel.set_available_tools([])
+        if self.generating:
+            self._mcp_reload_on_idle = True
+            return
+        self._restart_mcp()
+
+    def _enabled_tools(self, manager: MCPManager) -> list[Any]:
+        default = "ask" if self.settings.tool_approval == "ask" else "allow"
+        return [
+            tool
+            for tool in manager.list_tools()
+            if resolve_tool_policy(tool.name, self.settings.tool_permissions, default)
+            != "deny"
+        ]
+
     def _on_settings_applied(self) -> None:
         if self._closing:
             return
+        self.chat_view.set_reasoning_mode(self.settings.reasoning_mode)
         enabled = self.settings.mcp_master_enabled
         if enabled == self._mcp_enabled_state:
             return
@@ -193,6 +220,19 @@ class MainWindow(QMainWindow):
             self._start_mcp()
         else:
             self._stop_mcp()
+
+    def _refresh_prompt_files(self) -> None:
+        if self._closing:
+            return
+        self.settings_panel.set_prompt_files(
+            list_prompt_files(INSTRUCTIONS_DIR),
+            list_prompt_files(SKILLS_DIR),
+        )
+
+    def _open_prompt_folder(self, folder: str) -> None:
+        directory = INSTRUCTIONS_DIR if folder == "instructions" else SKILLS_DIR
+        directory.mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
 
     # ------------------------------------------------------------------ 构建
     def _build_ui(self) -> None:
@@ -219,6 +259,7 @@ class MainWindow(QMainWindow):
         center_layout.addWidget(self._build_topbar(center))
 
         self.chat_view = ChatView(center)
+        self.chat_view.set_reasoning_mode(self.settings.reasoning_mode)
         center_layout.addWidget(self.chat_view, 1)
 
         composer_area = QWidget(center)
@@ -251,6 +292,11 @@ class MainWindow(QMainWindow):
         self.settings_panel.models_changed.connect(self._on_models_changed)
         self.settings_panel.settings_applied.connect(self._on_settings_applied)
         self.settings_panel.mcp_reconnect_requested.connect(self._restart_mcp)
+        self.settings_panel.mcp_config_changed.connect(self._on_mcp_config_changed)
+        self.settings_panel.prompt_files_refresh_requested.connect(
+            self._refresh_prompt_files
+        )
+        self.settings_panel.prompt_folder_requested.connect(self._open_prompt_folder)
         root.addWidget(self.settings_panel)
 
         self.sidebar.setVisible(self.settings.sidebar_visible)
@@ -425,19 +471,24 @@ class MainWindow(QMainWindow):
         self.composer.set_generating(True)
         self.generating = True
 
-        messages = build_chat_messages(
-            self.settings,
-            [*conversation.messages, user_message],
-            INSTRUCTIONS_DIR,
-            SKILLS_DIR,
-        )
-        self._sent_count = len(messages)
         manager = (
             self._mcp_manager
             if self.settings.mcp_master_enabled and self._mcp_ready
             else None
         )
-        tools = mcp_tools_to_openai(manager.list_tools()) if manager is not None else []
+        tools = (
+            mcp_tools_to_openai(self._enabled_tools(manager))
+            if manager is not None
+            else []
+        )
+        messages = build_chat_messages(
+            self.settings,
+            [*conversation.messages, user_message],
+            INSTRUCTIONS_DIR,
+            SKILLS_DIR,
+            tools_available=bool(tools),
+        )
+        self._sent_count = len(messages)
         executor = manager if manager is not None else _UnavailableTools()
         client = OpenAICompatibleClient(
             base_url=self.settings.base_url,
@@ -452,6 +503,7 @@ class MainWindow(QMainWindow):
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_tokens,
             require_approval=self.settings.tool_approval == "ask",
+            tool_permissions=dict(self.settings.tool_permissions),
             parent=self,
         )
         worker.delta.connect(self._on_delta)
@@ -478,7 +530,7 @@ class MainWindow(QMainWindow):
             )
             bubble = self.chat_view.add_message(Message(role="assistant", model=model))
             assert bubble is not None
-            bubble.start_streaming(self.settings.show_reasoning)
+            bubble.start_streaming(self.settings.reasoning_mode)
             self.bubble = bubble
         return self.bubble
 
@@ -511,17 +563,16 @@ class MainWindow(QMainWindow):
             if worker is not None:
                 worker.resolve_approval(False)
             return
-        arguments = call.arguments.strip()
-        if len(arguments) > 800:
-            arguments = arguments[:799] + "…"
-        answer = QMessageBox.question(
-            self,
-            "确认工具调用",
-            f"模型请求调用工具：{call.name}\n\n参数：\n{arguments}\n\n允许执行吗？",
-            QMessageBox.Yes | QMessageBox.No,
-            QMessageBox.No,
-        )
-        worker.resolve_approval(answer == QMessageBox.Yes)
+        server = ""
+        manager = self._mcp_manager
+        if manager is not None:
+            for tool in manager.list_tools():
+                if tool.name == call.name:
+                    server = tool.server
+                    break
+        dialog = ToolApprovalDialog(call, server, self)
+        dialog.exec()
+        worker.resolve_approval(dialog.approved)
 
     def _finish_tool_cards(self, message: str) -> None:
         for call_id in self._running_tool_ids:
@@ -603,6 +654,10 @@ class MainWindow(QMainWindow):
         if worker is not None:
             worker.deleteLater()
         self._resume_close()
+        if self._mcp_reload_on_idle:
+            self._mcp_reload_on_idle = False
+            if not self._closing:
+                self._restart_mcp()
 
     def _finish_generation(self) -> None:
         self.generating = False

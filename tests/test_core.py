@@ -5,7 +5,14 @@ import httpx
 import pytest
 
 from app import config
-from app.config import Settings, load_settings, save_settings, seed_defaults
+from app.config import (
+    Settings,
+    load_mcp_servers,
+    load_settings,
+    save_mcp_servers,
+    save_settings,
+    seed_defaults,
+)
 from app.llm import (
     ChatError,
     chat_completions_url,
@@ -36,6 +43,8 @@ def test_settings_clamp():
         composer_width_percent=200,
         models=["m", "m", " "],
         tool_approval="bogus",
+        tool_permissions={"notes__find": "allow", "notes__write": "bogus", 3: "deny"},
+        workspace_dir="  E:/workspace  ",
     )
     settings.clamp()
     assert settings.temperature == 2.0
@@ -44,6 +53,8 @@ def test_settings_clamp():
     assert settings.composer_width_percent == 100
     assert settings.models == ["m"]
     assert settings.tool_approval == "ask"
+    assert settings.tool_permissions == {"notes__find": "allow"}
+    assert settings.workspace_dir == "E:/workspace"
 
     settings.tool_approval = "auto"
     settings.clamp()
@@ -59,6 +70,8 @@ def test_settings_roundtrip(tmp_path, monkeypatch):
         instruction_files=["a.md"],
         models=["m1", "m2"],
         tool_approval="auto",
+        tool_permissions={"notes__find": "ask"},
+        workspace_dir="E:/workspace",
     )
     save_settings(settings, path)
     loaded = load_settings(path)
@@ -67,6 +80,8 @@ def test_settings_roundtrip(tmp_path, monkeypatch):
     assert loaded.instruction_files == ["a.md"]
     assert loaded.models == ["m1", "m2"]
     assert loaded.tool_approval == "auto"
+    assert loaded.tool_permissions == {"notes__find": "ask"}
+    assert loaded.workspace_dir == "E:/workspace"
 
 
 def test_load_settings_invalid(tmp_path, monkeypatch):
@@ -76,6 +91,53 @@ def test_load_settings_invalid(tmp_path, monkeypatch):
     assert load_settings(path).model == config.DEFAULT_MODEL
 
 
+def test_load_settings_sanitizes_malformed_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "seed_defaults", lambda: None)
+    path = tmp_path / "settings.json"
+    path.write_text(
+        json.dumps(
+            {
+                "base_url": None,
+                "api_key": 123,
+                "model": None,
+                "system_prompt": None,
+                "instruction_files": "a.md",
+                "skill_files": None,
+                "models": "m1",
+                "temperature": "hot",
+                "max_tokens": None,
+                "chat_width_percent": "wide",
+                "composer_width_percent": None,
+                "use_system_prompt": "false",
+                "window_geometry": ["x", 1, 2, 3],
+                "tool_permissions": {
+                    "notes__find": "allow",
+                    "notes__write": "bogus",
+                },
+                "mcp_master_enabled": "false",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    loaded = load_settings(path)
+    assert loaded.base_url == config.DEFAULT_BASE_URL
+    assert loaded.api_key == "123"
+    assert loaded.model == config.DEFAULT_MODEL
+    assert loaded.system_prompt == Settings().system_prompt
+    assert loaded.instruction_files == []
+    assert loaded.skill_files == []
+    assert loaded.models == []
+    assert loaded.temperature == pytest.approx(0.7)
+    assert loaded.max_tokens == 0
+    assert loaded.chat_width_percent == 72
+    assert loaded.composer_width_percent == 70
+    assert loaded.use_system_prompt is False
+    assert loaded.window_geometry == []
+    assert loaded.tool_permissions == {"notes__find": "allow"}
+    assert loaded.mcp_master_enabled is False
+
+
 def test_seed_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DATA_DIR", tmp_path)
     monkeypatch.setattr(config, "CONVERSATIONS_DIR", tmp_path / "conversations")
@@ -83,9 +145,23 @@ def test_seed_defaults(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "SKILLS_DIR", tmp_path / "skills")
     monkeypatch.setattr(config, "MCP_FILE", tmp_path / "mcp.json")
     seed_defaults()
-    assert (tmp_path / "instructions" / "pi.md").is_file()
-    assert (tmp_path / "skills" / "find-skills.md").is_file()
+    assert (tmp_path / "instructions").is_dir()
+    assert (tmp_path / "skills").is_dir()
+    assert list((tmp_path / "instructions").iterdir()) == []
+    assert list((tmp_path / "skills").iterdir()) == []
     assert json.loads((tmp_path / "mcp.json").read_text(encoding="utf-8")) == {"servers": []}
+
+
+def test_save_mcp_servers_roundtrip_is_atomic(tmp_path):
+    path = tmp_path / "mcp.json"
+    servers = [
+        {"name": "fs", "transport": "stdio", "command": "npx", "args": ["-y"]},
+        {"name": "web", "transport": "http", "url": "https://example.com/mcp"},
+    ]
+    save_mcp_servers(servers, path)
+
+    assert load_mcp_servers(path) == servers
+    assert not path.with_suffix(".json.tmp").exists()
 
 
 def test_conversation_title_and_roundtrip():
@@ -216,6 +292,7 @@ def test_build_chat_messages(tmp_path):
         system_prompt="系统提示",
         instruction_files=["pi.md"],
         skill_files=["s.md", "../secret.md"],
+        workspace_dir=str(tmp_path),
     )
     messages = build_chat_messages(
         settings,
@@ -227,6 +304,14 @@ def test_build_chat_messages(tmp_path):
     assert "系统提示" in messages[0]["content"]
     assert "使用中文" in messages[0]["content"]
     assert "技能内容" in messages[0]["content"]
+    assert str(tmp_path) in messages[0]["content"]
+    content = messages[0]["content"]
+    assert (
+        content.index("系统提示")
+        < content.index(str(tmp_path))
+        < content.index("使用中文")
+        < content.index("技能内容")
+    )
     assert "secret" not in messages[0]["content"]
     assert messages[-1] == {"role": "user", "content": "hi"}
 
@@ -234,6 +319,34 @@ def test_build_chat_messages(tmp_path):
 def test_system_prompt_can_be_disabled():
     settings = Settings(use_system_prompt=False, system_prompt="x")
     assert build_chat_messages(settings, [], Path("."), Path(".")) == []
+
+
+def test_workspace_is_included_when_custom_prompt_is_disabled():
+    settings = Settings(use_system_prompt=False, workspace_dir="E:/workspace")
+    messages = build_chat_messages(settings, [], Path("."), Path("."))
+    assert messages == [
+        {
+            "role": "system",
+            "content": "当前工作文件夹：E:/workspace\n处理文件相关任务时，以此目录作为默认路径基准。",
+        }
+    ]
+
+
+def test_build_chat_messages_declares_tool_availability():
+    settings = Settings(use_system_prompt=False)
+    without_tools = build_chat_messages(
+        settings, [], Path("."), Path("."), tools_available=False
+    )
+    assert without_tools[0]["role"] == "system"
+    assert "当前没有可用的工具" in without_tools[0]["content"]
+    assert "DSML" in without_tools[0]["content"]
+    assert "Bash" in without_tools[0]["content"]
+
+    with_tools = build_chat_messages(
+        settings, [], Path("."), Path("."), tools_available=True
+    )
+    assert "只能使用本轮接口提供的工具" in with_tools[0]["content"]
+    assert "当前没有可用的工具" not in with_tools[0]["content"]
 
 
 def test_chat_completions_url():
@@ -307,3 +420,13 @@ def test_extract_delta():
     )
     assert (content, reasoning) == ("hi", "think")
     assert extract_delta({}) == ("", "")
+
+
+def test_settings_reasoning_mode_defaults_and_migrates():
+    assert Settings().reasoning_mode == "collapsed"
+    assert Settings.from_dict({"show_reasoning": True}).reasoning_mode == "expanded"
+    assert Settings.from_dict({"show_reasoning": False}).reasoning_mode == "hidden"
+
+    settings = Settings(reasoning_mode="bogus")
+    settings.clamp()
+    assert settings.reasoning_mode == "collapsed"

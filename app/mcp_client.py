@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Coroutine, Sequence
 from concurrent.futures import CancelledError, Future
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
-from typing import Any
+from typing import Any, TypeVar
 
 import httpx
 from anyio import BrokenResourceError, ClosedResourceError
@@ -26,8 +26,11 @@ from mcp.types import CallToolResult, PaginatedRequestParams, TextContent, Tool
 from .config import load_mcp_servers
 
 _CONNECT_TIMEOUT = 15.0
+_CLOSE_TIMEOUT = 3.0
+_JOIN_TIMEOUT = 1.0
 _MAX_TOOL_NAME = 64
 _INVALID_TOOL_CHAR = re.compile(r"[^a-zA-Z0-9_-]")
+_T = TypeVar("_T")
 
 
 class MCPError(Exception):
@@ -224,13 +227,48 @@ def _run_loop(ready: Future[asyncio.AbstractEventLoop]) -> None:
     try:
         with asyncio.Runner() as runner:
             loop = runner.get_loop()
+            if not ready.set_running_or_notify_cancel():
+                return
             ready.set_result(loop)
             loop.run_forever()
     except BaseException as error:
+        if ready.cancelled():
+            return
         if ready.done():
             raise
         # 把线程初始化失败交给等待 start() 的调用方。
-        ready.set_exception(error)
+        if ready.set_running_or_notify_cancel():
+            ready.set_exception(error)
+
+
+class _Runtime:
+    """每次启动独占一组线程和会话任务，延迟退出的旧线程只能清理自己的资源。"""
+
+    def __init__(self) -> None:
+        self.ready: Future[asyncio.AbstractEventLoop] = Future()
+        self.thread = threading.Thread(
+            target=_run_loop, args=(self.ready,), name="MCPManager", daemon=True
+        )
+        self.startup: Future[list[_Connection]] | None = None
+        self.server_tasks: dict[asyncio.Task[None], asyncio.Event] = {}
+
+    def submit(self, coroutine: Coroutine[Any, Any, _T]) -> Future[_T]:
+        try:
+            return asyncio.run_coroutine_threadsafe(coroutine, self.ready.result())
+        except BaseException:
+            coroutine.close()
+            raise
+
+    @staticmethod
+    def stop_loop(ready: Future[asyncio.AbstractEventLoop]) -> None:
+        if ready.cancelled() or ready.exception() is not None:
+            return
+        loop = ready.result()
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            if not loop.is_closed():
+                raise
 
 
 class MCPManager:
@@ -239,18 +277,19 @@ class MCPManager:
     def __init__(self, servers: Sequence[dict[str, Any]] | None = None) -> None:
         """省略 servers 时在 start() 读取 data/mcp.json。"""
         self._servers = deepcopy(servers)
+        self._start_lock = threading.Lock()
         self._lock = threading.Lock()
-        self._runtime: tuple[asyncio.AbstractEventLoop, threading.Thread] | None = None
+        self._runtime: _Runtime | None = None
         self._tools: dict[str, tuple[MCPTool, _Connection]] = {}
         self._connections: list[_Connection] = []
-        # 以下会话任务和调用任务由事件循环线程访问。
-        self._server_tasks: dict[asyncio.Task[None], asyncio.Event] = {}
-        self._calls: set[asyncio.Task[Any]] = set()
+        self._calls: dict[Future[ToolResult], threading.Event] = {}
 
     def start(self) -> None:
-        with self._lock:
-            if self._runtime is not None:
-                return
+        # 并发 start() 等同一次握手。close() 与 cancel_pending() 只取短期状态锁。
+        with self._start_lock:
+            with self._lock:
+                if self._runtime is not None:
+                    return
             servers = load_mcp_servers() if self._servers is None else self._servers
             enabled = [
                 server for server in servers if server.get("enabled") is not False
@@ -258,21 +297,22 @@ class MCPManager:
             if not enabled:
                 return
 
-            ready: Future[asyncio.AbstractEventLoop] = Future()
-            thread = threading.Thread(
-                target=_run_loop, args=(ready,), name="MCPManager", daemon=True
-            )
-            thread.start()
-            loop = ready.result()
-            self._runtime = loop, thread
+            runtime = _Runtime()
+            with self._lock:
+                runtime.thread.start()
+                self._runtime = runtime
             try:
-                self._connections = asyncio.run_coroutine_threadsafe(
-                    self._connect(enabled), loop
-                ).result()
-                for connection in self._connections:
+                runtime.ready.result()
+                with self._lock:
+                    if self._runtime is not runtime:
+                        return
+                    runtime.startup = runtime.submit(self._connect(enabled, runtime))
+                connections = runtime.startup.result()
+                tools: dict[str, tuple[MCPTool, _Connection]] = {}
+                for connection in connections:
                     server = connection.status.name
                     for tool in connection.tools:
-                        name = _tool_name(server, tool.name, self._tools)
+                        name = _tool_name(server, tool.name, tools)
                         tool_info = MCPTool(
                             name,
                             server,
@@ -280,9 +320,15 @@ class MCPManager:
                             tool.description or "",
                             tool.inputSchema,
                         )
-                        self._tools[name] = tool_info, connection
+                        tools[name] = tool_info, connection
+                with self._lock:
+                    if self._runtime is runtime:
+                        self._tools = tools
+                        self._connections = connections
+            except CancelledError:
+                self.close()
             except BaseException:
-                self._close_locked()
+                self.close()
                 raise
 
     def list_tools(self) -> list[MCPTool]:
@@ -309,21 +355,35 @@ class MCPManager:
                 raise MCPError(
                     f"调用工具 {name!r} 失败。服务器 {tool.server!r} 的连接已关闭"
                 )
-            loop, _ = self._runtime
-            future = asyncio.run_coroutine_threadsafe(
-                self._call(connection, tool.original_name, arguments),
-                loop,
+            cancelled = threading.Event()
+            future = self._runtime.submit(
+                self._call(connection, tool.original_name, arguments, cancelled)
             )
+            self._calls[future] = cancelled
 
         try:
             return future.result(timeout)
         except TimeoutError as error:
+            cancelled.set()
             future.cancel()
             raise MCPError(f"调用工具 {name!r} 超时（{timeout:g} 秒）") from error
         except CancelledError as error:
             raise MCPError(f"调用工具 {name!r} 已取消") from error
         except Exception as error:
             raise MCPError(f"调用工具 {name!r} 失败。{_error_text(error)}") from error
+        finally:
+            with self._lock:
+                self._calls.pop(future, None)
+
+    def cancel_pending(self) -> None:
+        """唤醒正在等待的调用方，并取消排队或执行中的工具。"""
+        with self._lock:
+            self._cancel_calls_locked()
+
+    def _cancel_calls_locked(self) -> None:
+        for future, cancelled in self._calls.items():
+            cancelled.set()
+            future.cancel()
 
     def server_status(self) -> list[ServerStatus]:
         with self._lock:
@@ -338,22 +398,44 @@ class MCPManager:
 
     def close(self) -> None:
         with self._lock:
-            self._close_locked()
-
-    def _close_locked(self) -> None:
-        if self._runtime is None:
-            return
-        loop, thread = self._runtime
-        try:
-            asyncio.run_coroutine_threadsafe(self._disconnect(), loop).result()
-        finally:
-            loop.call_soon_threadsafe(loop.stop)
-            thread.join()
+            runtime = self._runtime
+            if runtime is None:
+                return
             self._runtime = None
             self._tools.clear()
             self._connections.clear()
+            self._cancel_calls_locked()
+            self._calls.clear()
 
-    async def _connect(self, servers: list[dict[str, Any]]) -> list[_Connection]:
+        errors: list[str] = []
+        try:
+            if runtime.startup is None:
+                # 线程可能还在创建事件循环，此时还没有提交任何会话任务。
+                runtime.ready.cancel()
+            else:
+                runtime.startup.cancel()
+                cleanup = runtime.submit(self._disconnect(runtime))
+                try:
+                    cleanup.result(timeout=_CLOSE_TIMEOUT)
+                except TimeoutError:
+                    cleanup.cancel()
+                    errors.append(f"MCP 清理超时（{_CLOSE_TIMEOUT:g} 秒）")
+        except CancelledError:
+            pass
+        except Exception as error:  # noqa: BLE001 - 汇报清理错误前仍需停止事件循环
+            errors.append(f"MCP 清理失败。{_error_text(error)}")
+        finally:
+            runtime.ready.add_done_callback(runtime.stop_loop)
+            if runtime.thread is not threading.current_thread():
+                runtime.thread.join(timeout=_JOIN_TIMEOUT)
+        if runtime.thread.is_alive():
+            errors.append(f"MCP 后台线程退出超时（{_JOIN_TIMEOUT:g} 秒）")
+        if errors:
+            raise MCPError("。".join(errors))
+
+    async def _connect(
+        self, servers: list[dict[str, Any]], runtime: _Runtime
+    ) -> list[_Connection]:
         loop = asyncio.get_running_loop()
         pending: list[asyncio.Future[_Connection]] = []
         for config in servers:
@@ -366,38 +448,38 @@ class MCPManager:
             connection = _Connection(ServerStatus(name, transport, False))
             ready = loop.create_future()
             task = asyncio.create_task(_serve_connection(config, connection, ready))
-            self._server_tasks[task] = connection.stop
+            runtime.server_tasks[task] = connection.stop
             pending.append(ready)
-        return await asyncio.gather(*pending)
+        # 取消启动等待时，由各会话任务自行发布结果并退出。
+        await asyncio.wait(pending)
+        return [ready.result() for ready in pending]
 
+    @staticmethod
     async def _call(
-        self,
         connection: _Connection,
         name: str,
         arguments: dict[str, Any],
+        cancelled: threading.Event,
     ) -> ToolResult:
-        task = asyncio.current_task()
-        assert task is not None
+        if cancelled.is_set():
+            raise asyncio.CancelledError
         session = connection.session
         assert session is not None
-        self._calls.add(task)
         try:
             return _tool_result(await session.call_tool(name, arguments))
         except (BrokenResourceError, ClosedResourceError):
             connection.disconnect()
             raise
-        finally:
-            self._calls.discard(task)
 
-    async def _disconnect(self) -> None:
-        calls = tuple(self._calls)
-        for call in calls:
-            call.cancel()
-        await asyncio.gather(*calls, return_exceptions=True)
-        for stop in self._server_tasks.values():
-            stop.set()
-        results = await asyncio.gather(*self._server_tasks, return_exceptions=True)
-        self._server_tasks.clear()
+    @staticmethod
+    async def _disconnect(runtime: _Runtime) -> None:
+        for task, stop in runtime.server_tasks.items():
+            if runtime.startup is not None and runtime.startup.cancelled():
+                task.cancel()
+            else:
+                stop.set()
+        results = await asyncio.gather(*runtime.server_tasks, return_exceptions=True)
+        runtime.server_tasks.clear()
         for result in results:
             if isinstance(result, Exception):
                 raise result

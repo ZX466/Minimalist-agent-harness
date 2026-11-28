@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
 import pytest
@@ -51,6 +52,22 @@ class FakeExecutor:
         if isinstance(result, Exception):
             raise result
         return result
+
+
+def test_cancel_before_approval_wait_does_not_reopen_the_prompt():
+    from PySide6.QtCore import Qt
+
+    worker = AgentWorker(FakeClient(), [], [], FakeExecutor(), require_approval=True)
+    prompts = []
+    worker.approval_required.connect(prompts.append, Qt.DirectConnection)
+    worker.cancel()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        approval = pool.submit(worker._request_approval, ToolCall("id", "lookup", "{}"))
+        try:
+            assert approval.result(timeout=1) is False
+        finally:
+            worker.resolve_approval(False)
+    assert prompts == []
 
 
 def test_agent_returns_last_text_and_keeps_transcript_and_callbacks_in_order():

@@ -23,6 +23,14 @@ from PySide6.QtWidgets import (
 from ..models import Message
 from .theme import DANGER
 
+_REASONING_MODES = ("expanded", "collapsed", "hidden")
+
+
+def normalize_reasoning_mode(mode: str | bool) -> str:
+    if isinstance(mode, bool):
+        return "expanded" if mode else "hidden"
+    return mode if mode in _REASONING_MODES else "collapsed"
+
 
 def markdown_to_html(text: str) -> str:
     document = QTextDocument()
@@ -31,11 +39,19 @@ def markdown_to_html(text: str) -> str:
 
 
 class MessageBubble(QWidget):
-    def __init__(self, message: Message, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        message: Message,
+        parent: QWidget | None = None,
+        *,
+        reasoning_mode: str = "collapsed",
+    ) -> None:
         super().__init__(parent)
         self.role = message.role
         self._raw = message.content
         self._raw_reasoning = message.reasoning
+        self._reasoning_mode = normalize_reasoning_mode(reasoning_mode)
+        self._reasoning_initialized = False
         self._is_error = False
 
         outer = QHBoxLayout(self)
@@ -88,7 +104,7 @@ class MessageBubble(QWidget):
 
         if message.reasoning:
             self.reasoning_label.setText(message.reasoning)
-            self.reasoning_toggle.setVisible(True)
+            self.set_reasoning_mode(self._reasoning_mode)
         else:
             self.reasoning_toggle.setVisible(False)
 
@@ -114,10 +130,11 @@ class MessageBubble(QWidget):
         limit = int(width * (0.82 if self.role == "user" else 0.94))
         self.bubble.setMaximumWidth(max(240, limit))
 
-    def start_streaming(self, show_reasoning: bool = True) -> None:
+    def start_streaming(self, reasoning_mode: str | bool = "collapsed") -> None:
         self.text_label.setTextFormat(Qt.PlainText)
         self.text_label.setText("▍")
-        self._show_reasoning = show_reasoning
+        self._reasoning_mode = normalize_reasoning_mode(reasoning_mode)
+        self._reasoning_initialized = False
 
     def append_content(self, chunk: str) -> None:
         self._raw += chunk
@@ -127,12 +144,41 @@ class MessageBubble(QWidget):
     def append_reasoning(self, chunk: str) -> None:
         self._raw_reasoning += chunk
         self.reasoning_label.setText(self._raw_reasoning)
-        if not getattr(self, "_show_reasoning", True):
+        if self._reasoning_mode == "hidden":
+            self.reasoning_toggle.hide()
+            self.reasoning_box.hide()
             return
-        self.reasoning_toggle.setVisible(True)
-        if not self.reasoning_box.isVisible():
-            self.reasoning_toggle.setChecked(True)
-        self._toggle_reasoning(self.reasoning_toggle.isChecked())
+        self.reasoning_toggle.show()
+        if self._reasoning_initialized:
+            return
+        self._reasoning_initialized = True
+        expanded = self._reasoning_mode == "expanded"
+        self.reasoning_toggle.blockSignals(True)
+        self.reasoning_toggle.setChecked(expanded)
+        self.reasoning_toggle.blockSignals(False)
+        self._toggle_reasoning(expanded)
+
+    def set_reasoning_mode(self, mode: str | bool) -> None:
+        self._reasoning_mode = normalize_reasoning_mode(mode)
+        has_reasoning = bool(self._raw_reasoning.strip())
+        if (
+            self.role != "assistant"
+            or not has_reasoning
+            or self._reasoning_mode == "hidden"
+        ):
+            self.reasoning_toggle.blockSignals(True)
+            self.reasoning_toggle.setChecked(False)
+            self.reasoning_toggle.blockSignals(False)
+            self.reasoning_toggle.hide()
+            self.reasoning_box.hide()
+            return
+        expanded = self._reasoning_mode == "expanded"
+        self.reasoning_toggle.show()
+        self.reasoning_toggle.blockSignals(True)
+        self.reasoning_toggle.setChecked(expanded)
+        self.reasoning_toggle.blockSignals(False)
+        self._toggle_reasoning(expanded)
+        self._reasoning_initialized = True
 
     def finish_streaming(self) -> None:
         if not self._raw:
@@ -246,8 +292,8 @@ class ChatView(QWidget):
         self._rows: list[MessageBubble | ToolCallCard] = []
         self._tool_cards: dict[str, deque[ToolCallCard]] = {}
         self._column_width = 720
-
-
+        self._reasoning_mode = "collapsed"
+        self._scroll_pending = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -316,8 +362,15 @@ class ChatView(QWidget):
 
         calls = message.tool_calls if message.role == "assistant" else []
         bubble = None
-        if not calls or message.content.strip() or message.reasoning.strip():
-            bubble = MessageBubble(message, self.column)
+        show_reasoning = self._reasoning_mode != "hidden"
+        if (
+            not calls
+            or message.content.strip()
+            or (show_reasoning and message.reasoning.strip())
+        ):
+            bubble = MessageBubble(
+                message, self.column, reasoning_mode=self._reasoning_mode
+            )
             self._add_row(bubble)
         for call in calls:
             function = call["function"]
@@ -349,6 +402,12 @@ class ChatView(QWidget):
             self.stack.setCurrentIndex(1)
         self.scroll_to_bottom()
 
+    def set_reasoning_mode(self, mode: str | bool) -> None:
+        self._reasoning_mode = normalize_reasoning_mode(mode)
+        for row in self._rows:
+            if isinstance(row, MessageBubble):
+                row.set_reasoning_mode(self._reasoning_mode)
+
     def clear_messages(self) -> None:
         layout = self._messages_layout()
         while layout.count() > 1:
@@ -370,8 +429,12 @@ class ChatView(QWidget):
             row.set_bubble_max_width(self._column_width)
 
     def scroll_to_bottom(self) -> None:
+        if self._scroll_pending:
+            return
+        self._scroll_pending = True
         QTimer.singleShot(0, self._scroll_now)
 
     def _scroll_now(self) -> None:
+        self._scroll_pending = False
         bar = self.scroll.verticalScrollBar()
         bar.setValue(bar.maximum())

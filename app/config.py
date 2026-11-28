@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -32,6 +33,52 @@ MODEL_PRESETS = [
     "DeepSeek-V4.1-Flash",
     "DeepSeek-V4.1-Flash-Economy",
 ]
+DEFAULT_SYSTEM_PROMPT = (
+    "你是一个极简、可靠的智能助手。回答直接、准确，必要时才展开细节。"
+)
+
+
+def _as_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    return value if isinstance(value, str) else str(value)
+
+
+def _as_float(value: Any, default: float) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return result if math.isfinite(result) else default
+
+
+def _as_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _as_bool(value: Any, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in ("true", "1", "yes", "on"):
+            return True
+        if normalized in ("false", "0", "no", "off", ""):
+            return False
+        return default
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _as_str_list(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    names = [_as_str(item).strip() for item in value if item is not None]
+    return list(dict.fromkeys(name for name in names if name))
 
 
 @dataclass
@@ -45,19 +92,21 @@ class Settings:
     models: list[str] = field(default_factory=list)
 
     # prompt 组装
-    system_prompt: str = "你是一个极简、可靠的智能助手。回答直接、准确，必要时才展开细节。"
+    system_prompt: str = DEFAULT_SYSTEM_PROMPT
     use_system_prompt: bool = True
+    workspace_dir: str = ""
     instruction_files: list[str] = field(default_factory=list)
     skill_files: list[str] = field(default_factory=list)
 
     # MCP
     mcp_master_enabled: bool = False
     tool_approval: str = "ask"
+    tool_permissions: dict[str, str] = field(default_factory=dict)
 
     # 生成参数
     temperature: float = 0.7
     max_tokens: int = 0
-    show_reasoning: bool = True
+    reasoning_mode: str = "collapsed"
 
     # 布局
     chat_width_percent: int = 72
@@ -71,26 +120,70 @@ class Settings:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Settings:
+        data = dict(data)
+        if "reasoning_mode" not in data:
+            legacy = data.get("show_reasoning")
+            if legacy is not None:
+                data["reasoning_mode"] = "expanded" if legacy else "hidden"
         known = {item.name for item in fields(cls)}
         clean = {key: value for key, value in data.items() if key in known}
         return cls(**clean)
 
+    @property
+    def show_reasoning(self) -> bool:
+        """兼容旧配置：是否显示思考过程。"""
+        return self.reasoning_mode != "hidden"
+
+    @show_reasoning.setter
+    def show_reasoning(self, value: bool) -> None:
+        self.reasoning_mode = "expanded" if value else "hidden"
+
     def clamp(self) -> None:
-        self.temperature = min(2.0, max(0.0, float(self.temperature)))
-        self.max_tokens = max(0, int(self.max_tokens))
+        self.base_url = _as_str(self.base_url, DEFAULT_BASE_URL)
+        self.api_key = _as_str(self.api_key)
+        self.model = _as_str(self.model, DEFAULT_MODEL)
+        self.system_prompt = _as_str(self.system_prompt, DEFAULT_SYSTEM_PROMPT)
+        self.use_system_prompt = _as_bool(self.use_system_prompt, True)
+        self.workspace_dir = _as_str(self.workspace_dir).strip()
+        self.instruction_files = _as_str_list(self.instruction_files)
+        self.skill_files = _as_str_list(self.skill_files)
+        self.models = _as_str_list(self.models)
+
+        self.mcp_master_enabled = _as_bool(self.mcp_master_enabled, False)
         if self.tool_approval not in ("ask", "auto"):
             self.tool_approval = "ask"
-        self.chat_width_percent = min(100, max(50, int(self.chat_width_percent)))
-        self.composer_width_percent = min(100, max(40, int(self.composer_width_percent)))
-        self.instruction_files = [str(name) for name in self.instruction_files]
-        self.skill_files = [str(name) for name in self.skill_files]
-        if not isinstance(self.models, list):
-            self.models = []
-        self.models = list(
-            dict.fromkeys(
-                str(name).strip() for name in self.models if str(name).strip()
-            )
+        if not isinstance(self.tool_permissions, dict):
+            self.tool_permissions = {}
+        self.tool_permissions = {
+            name: value
+            for name, value in self.tool_permissions.items()
+            if isinstance(name, str) and value in ("allow", "ask", "deny")
+        }
+
+        self.temperature = min(2.0, max(0.0, _as_float(self.temperature, 0.7)))
+        self.max_tokens = max(0, _as_int(self.max_tokens, 0))
+        if self.reasoning_mode not in ("expanded", "collapsed", "hidden"):
+            self.reasoning_mode = "collapsed"
+
+        self.chat_width_percent = min(
+            100, max(50, _as_int(self.chat_width_percent, 72))
         )
+        self.composer_width_percent = min(
+            100, max(40, _as_int(self.composer_width_percent, 70))
+        )
+        self.sync_widths = _as_bool(self.sync_widths, True)
+        self.sidebar_visible = _as_bool(self.sidebar_visible, True)
+        self.settings_visible = _as_bool(self.settings_visible, True)
+        geometry: list[int] = []
+        if isinstance(self.window_geometry, (list, tuple)) and len(
+            self.window_geometry
+        ) == 4:
+            try:
+                geometry = [int(value) for value in self.window_geometry]
+            except (TypeError, ValueError, OverflowError):
+                geometry = []
+        self.window_geometry = geometry
+        self.version = _as_str(self.version, APP_VERSION)
 
 
 def ensure_data_dirs() -> None:
@@ -104,33 +197,8 @@ def _write_if_missing(path: Path, content: str) -> None:
 
 
 def seed_defaults() -> None:
-    """首次运行时生成示例指令、技能与 MCP 配置模板。"""
+    """首次运行时只创建目录和空的 MCP 配置，不生成指令或技能内容。"""
     ensure_data_dirs()
-    _write_if_missing(
-        INSTRUCTIONS_DIR / "pi.md",
-        "# 工作方式\n\n"
-        "- 使用简体中文回答。\n"
-        "- 先给结论，再给必要说明。\n"
-        "- 不确定时明确说明，不编造。\n",
-    )
-    _write_if_missing(
-        SKILLS_DIR / "find-skills.md",
-        "---\n"
-        "name: find-skills\n"
-        "description: 动手前先检索已有技能，命中则按技能步骤执行。\n"
-        "---\n\n"
-        "# find-skills\n\n"
-        "在开始实现前，先检查技能目录中是否有匹配的说明；命中时优先遵循技能内容。\n",
-    )
-    _write_if_missing(
-        SKILLS_DIR / "orchestration.md",
-        "---\n"
-        "name: orchestration\n"
-        "description: 任务可拆分时，先列计划再分步执行。\n"
-        "---\n\n"
-        "# orchestration\n\n"
-        "面对多步骤任务时，先给出简短计划，再逐项完成并汇报结果。\n",
-    )
     _write_if_missing(MCP_FILE, '{\n  "servers": []\n}\n')
 
 
@@ -160,7 +228,7 @@ def save_settings(settings: Settings, path: Path = SETTINGS_FILE) -> None:
 
 
 def load_mcp_servers(path: Path = MCP_FILE) -> list[dict[str, Any]]:
-    """读取 MCP 配置；第一阶段只做展示与本地校验。"""
+    """读取 MCP 服务器配置。"""
     if not path.exists():
         return []
     try:
@@ -171,3 +239,15 @@ def load_mcp_servers(path: Path = MCP_FILE) -> list[dict[str, Any]]:
     if not isinstance(servers, list):
         return []
     return [item for item in servers if isinstance(item, dict)]
+
+
+def save_mcp_servers(
+    servers: list[dict[str, Any]],
+    path: Path = MCP_FILE,
+) -> None:
+    """原子写入 MCP 服务器配置。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    payload = json.dumps({"servers": servers}, ensure_ascii=False, indent=2)
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, path)
