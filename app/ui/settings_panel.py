@@ -32,9 +32,10 @@ from PySide6.QtWidgets import (
 from ..config import (
     BASE_DIR,
     INSTRUCTIONS_DIR,
-    MODEL_PRESETS,
     SKILLS_DIR,
     Settings,
+    build_model_choices,
+    is_volcano_agent_plan_base_url,
     load_mcp_servers,
     save_mcp_servers,
     save_settings,
@@ -51,6 +52,14 @@ def format_size(size: int) -> str:
     if size < 1024 * 1024:
         return f"{size / 1024:.1f} KB"
     return f"{size / (1024 * 1024):.1f} MB"
+
+
+def format_prompt_name(name: str) -> str:
+    """技能目录显示文件夹名，其他提示词文件显示原文件名。"""
+    path = Path(name)
+    if path.name.lower() == "skill.md" and path.parent.name:
+        return path.parent.name
+    return path.name
 
 
 def soft_wrap(text: str, limit: int = 240) -> str:
@@ -84,6 +93,8 @@ class SettingsPanel(QWidget):
         self.skill_checks: dict[str, QCheckBox] = {}
         self._models_worker: ModelsWorker | None = None
         self._check_worker: ModelCheckWorker | None = None
+        self._models_request_url = ""
+        self._models_fetch_failed = False
         self.mcp_status_labels: dict[str, QLabel] = {}
         self.mcp_server_enabled_checks: dict[str, QCheckBox] = {}
         self.mcp_servers: list[dict[str, Any]] = []
@@ -367,7 +378,9 @@ class SettingsPanel(QWidget):
             row_layout = QHBoxLayout(row)
             row_layout.setContentsMargins(0, 0, 0, 0)
             row_layout.setSpacing(8)
-            display = self.fontMetrics().elidedText(name, Qt.ElideMiddle, 150)
+            display = self.fontMetrics().elidedText(
+                format_prompt_name(name), Qt.ElideMiddle, 150
+            )
             check = QCheckBox(display, row)
             check.setToolTip(name)
             check.setChecked(name in enabled)
@@ -794,6 +807,20 @@ class SettingsPanel(QWidget):
         row2.addWidget(self.max_tokens_spin)
         box.addLayout(row2)
 
+        row_steps = QHBoxLayout()
+        row_steps.addWidget(QLabel("工具调用上限"))
+        row_steps.addStretch(1)
+        self.max_steps_spin = QSpinBox()
+        self.max_steps_spin.setRange(0, 200)
+        self.max_steps_spin.setSpecialValueText("不限制")
+        self.max_steps_spin.setValue(min(self.settings.max_steps, 200))
+        self.max_steps_spin.setToolTip(
+            "每轮对话最多允许的模型/工具循环步数；0 表示不限制。"
+        )
+        self.max_steps_spin.valueChanged.connect(self._on_max_steps_changed)
+        row_steps.addWidget(self.max_steps_spin)
+        box.addLayout(row_steps)
+
         row3 = QHBoxLayout()
         row3.setSpacing(8)
         row3.addWidget(QLabel("思考过程"))
@@ -817,7 +844,13 @@ class SettingsPanel(QWidget):
 
     # ------------------------------------------------------------------ 回调
     def _on_base_url_changed(self, text: str) -> None:
+        changed = text != self.settings.base_url
         self.settings.base_url = text
+        if changed:
+            # 地址变化后，旧的失败兜底不再适用；预设只在当前地址失败后出现。
+            self._models_fetch_failed = False
+            self._refresh_model_combo()
+            self.models_changed.emit(self._model_choices())
         self.schedule_save()
 
     def _on_api_key_changed(self, text: str) -> None:
@@ -825,7 +858,21 @@ class SettingsPanel(QWidget):
         self.schedule_save()
 
     def _model_choices(self) -> list[str]:
-        return list(dict.fromkeys([*MODEL_PRESETS, *self.settings.models]))
+        # 火山 Agent Plan 不支持 /models：没有拉取结果时用内置列表兜底；
+        # 其他地址即使拉取失败也不能混入这些预设。
+        include_presets = self._models_fetch_failed or not self.settings.models
+        return build_model_choices(
+            self.settings.base_url,
+            self.settings.models,
+            include_presets=include_presets,
+        )
+
+    def _refresh_model_combo(self) -> None:
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_combo.addItems(self._model_choices())
+        self.model_combo.setCurrentText(self.settings.model)
+        self.model_combo.blockSignals(False)
 
     def set_model(self, model: str) -> None:
         if self.model_combo.currentText() == model:
@@ -858,26 +905,45 @@ class SettingsPanel(QWidget):
         worker.failed.connect(self._on_models_failed)
         worker.finished.connect(self._on_network_worker_finished)
         self._models_worker = worker
+        self._models_request_url = base_url
         self.fetch_models_button.setEnabled(False)
         self.fetch_models_button.setText("拉取中…")
         self._set_status("正在拉取模型列表…")
         worker.start()
 
     def _on_models_loaded(self, models: list[str]) -> None:
+        if not self._models_response_is_current():
+            self._set_status("接口地址已更改，忽略上次拉取结果", error=True)
+            return
         fetched = [str(name).strip() for name in models if str(name).strip()]
-        self.settings.models = list(dict.fromkeys([*self.settings.models, *fetched]))
+        # 成功的拉取结果就是该地址的完整模型列表，不再拼接旧列表。
+        self.settings.models = list(dict.fromkeys(fetched))
+        self._models_fetch_failed = False
         choices = self._model_choices()
-        self.model_combo.blockSignals(True)
-        self.model_combo.clear()
-        self.model_combo.addItems(choices)
-        self.model_combo.setCurrentText(self.settings.model)
-        self.model_combo.blockSignals(False)
+        self._refresh_model_combo()
         self.models_changed.emit(choices)
         self._set_status(f"已获取 {len(fetched)} 个模型，可在输入框中选择。")
         self.schedule_save()
 
     def _on_models_failed(self, message: str) -> None:
-        self._set_status(f"拉取失败：{message}", error=True)
+        if not self._models_response_is_current():
+            self._set_status("接口地址已更改，忽略上次拉取结果", error=True)
+            return
+        fallback = is_volcano_agent_plan_base_url(self.settings.base_url)
+        self._models_fetch_failed = fallback
+        self._refresh_model_combo()
+        if fallback:
+            self.models_changed.emit(self._model_choices())
+            self._set_status(
+                f"拉取失败：{message}；已显示火山 Agent Plan 内置模型列表",
+                error=True,
+            )
+        else:
+            self._set_status(f"拉取失败：{message}", error=True)
+
+    def _models_response_is_current(self) -> bool:
+        request_url = self._models_request_url.strip()
+        return not request_url or request_url == self.settings.base_url.strip()
 
     def check_model(self) -> None:
         if self._check_worker is not None:
@@ -1039,6 +1105,10 @@ class SettingsPanel(QWidget):
 
     def _on_max_tokens_changed(self, value: int) -> None:
         self.settings.max_tokens = value
+        self.schedule_save()
+
+    def _on_max_steps_changed(self, value: int) -> None:
+        self.settings.max_steps = value
         self.schedule_save()
 
     def _on_reasoning_mode_changed(self) -> None:

@@ -13,7 +13,7 @@ from .mcp_client import MCPTool, ToolResult
 
 _MAX_RESULT_LENGTH = 20_000
 _TRUNCATED = "\n[truncated]"
-_STEP_LIMIT_NOTICE = "已达到工具调用上限"
+_STEP_LIMIT_NOTICE = "已达到工具调用上限（可在设置中调整）"
 
 
 @dataclass
@@ -131,19 +131,20 @@ def run_agent(
     tools: list[dict[str, Any]],
     executor: ToolExecutor,
     *,
-    max_steps: int = 8,
+    max_steps: int = 50,
     temperature: float = 0.7,
     max_tokens: int = 0,
     cancel: threading.Event | None = None,
     callbacks: AgentCallbacks = _DEFAULT_CALLBACKS,
 ) -> AgentResult:
     cancel = cancel if cancel is not None else threading.Event()
-    result = AgentResult(
-        "", "", list(messages), exhausted=max_steps <= 0 and not cancel.is_set()
-    )
+    result = AgentResult("", "", list(messages))
     reasoning: list[str] = []
 
-    for step in range(1, max_steps + 1):
+    step = 0
+    # max_steps <= 0 表示不限制步数；否则在达到上限时保留已有内容并停止。
+    while max_steps <= 0 or step < max_steps:
+        step += 1
         if cancel.is_set():
             break
         result.steps = step
@@ -163,7 +164,7 @@ def run_agent(
             break
         if outcome.finish_reason in {"length", "content_filter"}:
             break
-        if step == max_steps:
+        if max_steps > 0 and step >= max_steps:
             notice = (
                 f"\n\n{_STEP_LIMIT_NOTICE}" if outcome.content else _STEP_LIMIT_NOTICE
             )

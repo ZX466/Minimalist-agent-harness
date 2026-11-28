@@ -285,8 +285,24 @@ def test_agent_does_not_execute_calls_at_the_step_limit():
 
     assert executor.calls == [("first", {}, 120.0)]
     assert result.steps == 2 and result.exhausted and not result.stopped
-    assert result.content == "Partial answer\n\n已达到工具调用上限"
+    assert result.content == "Partial answer\n\n已达到工具调用上限（可在设置中调整）"
     assert result.messages[-1] == {"role": "assistant", "content": result.content}
+
+
+def test_agent_zero_max_steps_means_no_tool_limit():
+    client = FakeClient(
+        StreamOutcome("", "", [ToolCall("one", "first", "{}")], "tool_calls"),
+        StreamOutcome("", "", [ToolCall("two", "second", "{}")], "tool_calls"),
+        StreamOutcome("done", "", [], "stop"),
+    )
+    executor = FakeExecutor(ToolResult("one"), ToolResult("two"))
+
+    result = run_agent(client, [], [], executor, max_steps=0)
+
+    assert executor.calls == [("first", {}, 120.0), ("second", {}, 120.0)]
+    assert result.steps == 3
+    assert result.content == "done"
+    assert not result.exhausted
 
 
 def test_cancel_during_stream_retains_partial_text_without_calling_tools():

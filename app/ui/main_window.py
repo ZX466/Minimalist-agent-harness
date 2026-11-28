@@ -24,9 +24,9 @@ from ..agent import AgentResult, mcp_tools_to_openai
 from ..config import (
     APP_NAME,
     INSTRUCTIONS_DIR,
-    MODEL_PRESETS,
     SKILLS_DIR,
     Settings,
+    build_model_choices,
     load_settings,
     save_settings,
 )
@@ -55,6 +55,24 @@ def list_prompt_files(directory: Path) -> list[tuple[str, int]]:
             except OSError:
                 continue
     return files
+
+
+def list_skill_files(directory: Path) -> list[tuple[str, int]]:
+    """技能既支持目录内的 SKILL.md，也兼容直接的 .md/.txt 文件。"""
+    files = list_prompt_files(directory)
+    if not directory.is_dir():
+        return files
+    for path in sorted(directory.iterdir()):
+        if not path.is_dir():
+            continue
+        skill = path / "SKILL.md"
+        if not skill.is_file():
+            continue
+        try:
+            files.append((f"{path.name}/SKILL.md", skill.stat().st_size))
+        except OSError:
+            continue
+    return sorted(files)
 
 
 class _UnavailableTools:
@@ -226,7 +244,7 @@ class MainWindow(QMainWindow):
             return
         self.settings_panel.set_prompt_files(
             list_prompt_files(INSTRUCTIONS_DIR),
-            list_prompt_files(SKILLS_DIR),
+            list_skill_files(SKILLS_DIR),
         )
 
     def _open_prompt_folder(self, folder: str) -> None:
@@ -284,7 +302,7 @@ class MainWindow(QMainWindow):
         self.settings_panel = SettingsPanel(
             self.settings,
             list_prompt_files(INSTRUCTIONS_DIR),
-            list_prompt_files(SKILLS_DIR),
+            list_skill_files(SKILLS_DIR),
             central,
         )
         self.settings_panel.widths_changed.connect(self._apply_layout_widths)
@@ -335,10 +353,12 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ 布局
     def settings_model_choices(self) -> list[str]:
-        models = list(dict.fromkeys([*MODEL_PRESETS, *self.settings.models]))
-        if self.settings.model and self.settings.model not in models:
-            models.insert(0, self.settings.model)
-        return models
+        return build_model_choices(
+            self.settings.base_url,
+            self.settings.models,
+            self.settings.model,
+            include_presets=not self.settings.models,
+        )
 
     def _apply_layout_widths(self) -> None:
         settings = self.settings
@@ -502,6 +522,7 @@ class MainWindow(QMainWindow):
             executor,
             temperature=self.settings.temperature,
             max_tokens=self.settings.max_tokens,
+            max_steps=self.settings.max_steps,
             require_approval=self.settings.tool_approval == "ask",
             tool_permissions=dict(self.settings.tool_permissions),
             parent=self,

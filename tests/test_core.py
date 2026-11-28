@@ -39,6 +39,7 @@ def test_settings_clamp():
     settings = Settings(
         temperature=3.5,
         max_tokens=-5,
+        max_steps=500,
         chat_width_percent=10,
         composer_width_percent=200,
         models=["m", "m", " "],
@@ -49,6 +50,7 @@ def test_settings_clamp():
     settings.clamp()
     assert settings.temperature == 2.0
     assert settings.max_tokens == 0
+    assert settings.max_steps == 200
     assert settings.chat_width_percent == 50
     assert settings.composer_width_percent == 100
     assert settings.models == ["m"]
@@ -59,6 +61,41 @@ def test_settings_clamp():
     settings.tool_approval = "auto"
     settings.clamp()
     assert settings.tool_approval == "auto"
+
+    settings.max_steps = -3
+    settings.clamp()
+    assert settings.max_steps == 0
+
+
+def test_volcano_agent_plan_url_detection():
+    assert config.is_volcano_agent_plan_base_url(config.DEFAULT_BASE_URL)
+    assert config.is_volcano_agent_plan_base_url(config.DEFAULT_BASE_URL + "/")
+    assert not config.is_volcano_agent_plan_base_url("https://example.com/v1")
+    assert not config.is_volcano_agent_plan_base_url(
+        "https://ark.cn-beijing.volces.com/api/v3"
+    )
+    assert not config.is_volcano_agent_plan_base_url("")
+
+
+def test_model_choices_only_use_presets_for_volcano():
+    assert config.build_model_choices(
+        "https://example.com/v1",
+        ["模型A"],
+        include_presets=True,
+    ) == ["模型A"]
+    assert "Doubao-Seed-2.1-pro" in config.build_model_choices(
+        config.DEFAULT_BASE_URL,
+        [],
+        "自定义模型",
+        include_presets=True,
+    )
+    choices = config.build_model_choices(
+        config.DEFAULT_BASE_URL,
+        ["模型A"],
+        include_presets=True,
+    )
+    assert choices[: len(config.MODEL_PRESETS)] == config.MODEL_PRESETS
+    assert choices[-1] == "模型A"
 
 
 def test_settings_roundtrip(tmp_path, monkeypatch):
@@ -71,6 +108,7 @@ def test_settings_roundtrip(tmp_path, monkeypatch):
         models=["m1", "m2"],
         tool_approval="auto",
         tool_permissions={"notes__find": "ask"},
+        max_steps=20,
         workspace_dir="E:/workspace",
     )
     save_settings(settings, path)
@@ -81,6 +119,7 @@ def test_settings_roundtrip(tmp_path, monkeypatch):
     assert loaded.models == ["m1", "m2"]
     assert loaded.tool_approval == "auto"
     assert loaded.tool_permissions == {"notes__find": "ask"}
+    assert loaded.max_steps == 20
     assert loaded.workspace_dir == "E:/workspace"
 
 
@@ -106,6 +145,7 @@ def test_load_settings_sanitizes_malformed_values(tmp_path, monkeypatch):
                 "models": "m1",
                 "temperature": "hot",
                 "max_tokens": None,
+                "max_steps": "many",
                 "chat_width_percent": "wide",
                 "composer_width_percent": None,
                 "use_system_prompt": "false",
@@ -130,6 +170,7 @@ def test_load_settings_sanitizes_malformed_values(tmp_path, monkeypatch):
     assert loaded.models == []
     assert loaded.temperature == pytest.approx(0.7)
     assert loaded.max_tokens == 0
+    assert loaded.max_steps == 50
     assert loaded.chat_width_percent == 72
     assert loaded.composer_width_percent == 70
     assert loaded.use_system_prompt is False
@@ -314,6 +355,19 @@ def test_build_chat_messages(tmp_path):
     )
     assert "secret" not in messages[0]["content"]
     assert messages[-1] == {"role": "user", "content": "hi"}
+
+
+def test_build_chat_messages_loads_skill_directories(tmp_path):
+    skills = tmp_path / "skills"
+    skill = skills / "figma"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("Figma 工作流", encoding="utf-8")
+    settings = Settings(skill_files=["figma/SKILL.md"])
+
+    messages = build_chat_messages(settings, [], tmp_path, skills)
+
+    assert "## 技能：figma" in messages[0]["content"]
+    assert "Figma 工作流" in messages[0]["content"]
 
 
 def test_system_prompt_can_be_disabled():

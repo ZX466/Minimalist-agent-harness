@@ -10,7 +10,7 @@ import app.ui.chat_view as chat_view_module
 import app.ui.main_window as main_window_module
 import app.ui.settings_panel as settings_panel_module
 from app.agent import AgentResult
-from app.config import Settings
+from app.config import DEFAULT_BASE_URL, Settings
 from app.llm import ToolCall
 from app.mcp_client import MCPTool, ServerStatus, ToolResult
 from app.models import Conversation, Message
@@ -18,7 +18,7 @@ from app.storage import ConversationStore
 from app.ui.approval_dialog import ToolApprovalDialog
 from app.ui.chat_view import ChatView, MessageBubble, ToolCallCard
 from app.ui.composer import Composer
-from app.ui.main_window import MainWindow
+from app.ui.main_window import MainWindow, list_skill_files
 from app.ui.mcp_dialog import MCPDialog
 from app.ui.settings_panel import SettingsPanel, soft_wrap
 from app.ui.theme import QSS
@@ -43,6 +43,7 @@ class FakeAgentWorker(QObject):
         *,
         temperature,
         max_tokens,
+        max_steps=50,
         require_approval=False,
         tool_permissions=None,
         parent=None,
@@ -51,6 +52,7 @@ class FakeAgentWorker(QObject):
         self.messages = messages
         self.tools = tools
         self.executor = executor
+        self.max_steps = max_steps
         self.require_approval = require_approval
         self.tool_permissions = tool_permissions or {}
         self.approvals: list[bool] = []
@@ -188,6 +190,19 @@ def test_chat_view_coalesces_scroll_requests(app, monkeypatch):
         view.deleteLater()
 
 
+def test_list_skill_files_includes_skill_directories(tmp_path):
+    (tmp_path / "plain.md").write_text("flat", encoding="utf-8")
+    skill = tmp_path / "figma"
+    skill.mkdir()
+    (skill / "SKILL.md").write_text("nested", encoding="utf-8")
+    (skill / "SKILL.md.tmp").write_text("ignore", encoding="utf-8")
+    (tmp_path / "empty").mkdir()
+
+    files = list_skill_files(tmp_path)
+
+    assert [name for name, _ in files] == ["figma/SKILL.md", "plain.md"]
+
+
 def test_chat_view_tool_card_expands_and_clears(app):
     view = ChatView()
     view.setStyleSheet(QSS)
@@ -320,6 +335,23 @@ class FakeModelsWorker(QObject):
         self.finished.emit()
 
 
+class FailingModelsWorker(FakeModelsWorker):
+    def _emit(self) -> None:
+        self.failed.emit("服务不可用")
+        self.finished.emit()
+
+
+class FlakyModelsWorker(FakeModelsWorker):
+    fail = True
+
+    def _emit(self) -> None:
+        if self.fail:
+            self.failed.emit("服务不可用")
+        else:
+            self.loaded.emit(["模型A", "模型B"])
+        self.finished.emit()
+
+
 def test_composer_set_models(app):
     composer = Composer(["a", "b"], "a")
     try:
@@ -418,6 +450,34 @@ def test_settings_panel_refreshes_prompt_file_checks(app, monkeypatch):
         panel.deleteLater()
 
 
+def test_settings_panel_shows_skill_directory_name(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    settings = Settings(skill_files=["figma/SKILL.md"])
+    panel = SettingsPanel(settings, [], [("figma/SKILL.md", 20)])
+    try:
+        check = panel.skill_checks["figma/SKILL.md"]
+        assert check.text() == "figma"
+        assert check.toolTip() == "figma/SKILL.md"
+        assert check.isChecked()
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_tool_step_limit_controls_setting(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    settings = Settings(max_steps=17)
+    panel = SettingsPanel(settings, [], [])
+    try:
+        assert panel.max_steps_spin.value() == 17
+        panel.max_steps_spin.setValue(0)
+        assert settings.max_steps == 0
+        assert panel._save_timer.isActive()
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
 def test_settings_panel_prompt_file_toggle_schedules_save(app, monkeypatch):
     saved = []
     monkeypatch.setattr(
@@ -504,6 +564,86 @@ def test_settings_panel_fetch_models(app, monkeypatch):
         panel.deleteLater()
 
 
+def test_settings_panel_other_base_url_has_no_preset_models(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "ModelsWorker", FakeModelsWorker)
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    settings = Settings(base_url="https://example.com/v1", model="自定义模型")
+    panel = SettingsPanel(settings, [], [])
+    try:
+        assert panel.model_combo.findText("Doubao-Seed-2.1-pro") < 0
+        panel.fetch_models_button.click()
+        QTest.qWait(100)
+        assert settings.models == ["模型A", "模型B"]
+        assert panel.model_combo.findText("模型A") >= 0
+        assert panel.model_combo.findText("Doubao-Seed-2.1-pro") < 0
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_settings_panel_volcano_uses_presets_until_fetch_succeeds(app, monkeypatch):
+    monkeypatch.setattr(settings_panel_module, "ModelsWorker", FlakyModelsWorker)
+    monkeypatch.setattr(settings_panel_module, "save_settings", lambda *a, **k: None)
+    FlakyModelsWorker.fail = True
+    settings = Settings(base_url=DEFAULT_BASE_URL)
+    panel = SettingsPanel(settings, [], [])
+    try:
+        preset = "Doubao-Seed-2.1-pro"
+        assert panel.model_combo.findText(preset) >= 0
+        panel.fetch_models_button.click()
+        QTest.qWait(100)
+        assert panel.model_combo.findText(preset) >= 0
+        assert "内置模型" in panel.models_status.text()
+
+        FlakyModelsWorker.fail = False
+        panel.fetch_models_button.click()
+        QTest.qWait(100)
+        assert panel.model_combo.findText("模型A") >= 0
+        assert panel.model_combo.findText(preset) < 0
+        assert settings.models == ["模型A", "模型B"]
+    finally:
+        panel.shutdown()
+        panel.deleteLater()
+
+
+def test_main_window_other_base_url_has_no_preset_models(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "app.ui.main_window.save_settings", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "app.ui.settings_panel.save_settings", lambda *args, **kwargs: None
+    )
+    window = MainWindow(
+        Settings(base_url="https://example.com/v1", model="自定义模型"),
+        ConversationStore(tmp_path),
+    )
+    try:
+        choices = window.settings_model_choices()
+        assert choices == ["自定义模型"]
+        assert "Doubao-Seed-2.1-pro" not in choices
+    finally:
+        window.close()
+
+
+def test_main_window_volcano_base_url_uses_presets(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        "app.ui.main_window.save_settings", lambda *args, **kwargs: None
+    )
+    monkeypatch.setattr(
+        "app.ui.settings_panel.save_settings", lambda *args, **kwargs: None
+    )
+    window = MainWindow(
+        Settings(base_url=DEFAULT_BASE_URL, model="DeepSeek-V4.1-Flash"),
+        ConversationStore(tmp_path),
+    )
+    try:
+        choices = window.settings_model_choices()
+        assert "DeepSeek-V4.1-Flash" in choices
+        assert "Doubao-Seed-2.1-pro" in choices
+    finally:
+        window.close()
+
+
 def test_send_message_streams_to_disk(app, tmp_path, fake_workers):
     store = ConversationStore(tmp_path)
     window = MainWindow(Settings(model="model-a"), store)
@@ -588,6 +728,7 @@ def test_agent_round_displays_ordered_cards_and_persists_tool_metadata(
         window.send_message("Find note")
         worker = window.worker
         assert worker.executor is startup.manager
+        assert worker.max_steps == window.settings.max_steps
         assert worker.tools == [
             {
                 "type": "function",

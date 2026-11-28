@@ -8,6 +8,7 @@ import os
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data"
@@ -33,6 +34,42 @@ MODEL_PRESETS = [
     "DeepSeek-V4.1-Flash",
     "DeepSeek-V4.1-Flash-Economy",
 ]
+
+
+def is_volcano_agent_plan_base_url(base_url: str) -> bool:
+    """判断地址是否为火山引擎 Agent Plan 的内置模型兜底地址。"""
+    value = (base_url or "").strip()
+    if not value:
+        return False
+    try:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    return (
+        host == "ark.cn-beijing.volces.com"
+        and parsed.path.rstrip("/") == "/api/plan/v3"
+    )
+
+
+def build_model_choices(
+    base_url: str,
+    fetched_models: list[str],
+    current_model: str = "",
+    *,
+    include_presets: bool = False,
+) -> list[str]:
+    """按地址生成模型候选；预设只作为火山 Agent Plan 拉取失败时的兜底。"""
+    models = [str(name).strip() for name in fetched_models if str(name).strip()]
+    if include_presets and is_volcano_agent_plan_base_url(base_url):
+        models = [*MODEL_PRESETS, *models]
+    choices = list(dict.fromkeys(models))
+    current = (current_model or "").strip()
+    if current and current not in choices:
+        choices.insert(0, current)
+    return choices
+
+
 DEFAULT_SYSTEM_PROMPT = (
     "你是一个极简、可靠的智能助手。回答直接、准确，必要时才展开细节。"
 )
@@ -106,6 +143,7 @@ class Settings:
     # 生成参数
     temperature: float = 0.7
     max_tokens: int = 0
+    max_steps: int = 50
     reasoning_mode: str = "collapsed"
 
     # 布局
@@ -162,6 +200,7 @@ class Settings:
 
         self.temperature = min(2.0, max(0.0, _as_float(self.temperature, 0.7)))
         self.max_tokens = max(0, _as_int(self.max_tokens, 0))
+        self.max_steps = min(200, max(0, _as_int(self.max_steps, 50)))
         if self.reasoning_mode not in ("expanded", "collapsed", "hidden"):
             self.reasoning_mode = "collapsed"
 

@@ -21,18 +21,30 @@ _TOOLS_NOTICE = (
 
 
 def _safe_text(directory: Path, name: str) -> str:
-    """只允许读取目录内的普通文件，防止 ../ 逃逸。"""
+    """只允许读取目录内的普通文件，防止 ../ 或符号链接逃逸。"""
     try:
-        directory = directory.resolve()
-        candidate = (directory / name).resolve()
-    except OSError:
+        root = directory.resolve()
+        candidate = (root / name).resolve()
+    except (OSError, ValueError):
         return ""
-    if candidate.parent != directory or not candidate.is_file():
+    if (
+        candidate == root
+        or not candidate.is_relative_to(root)
+        or not candidate.is_file()
+    ):
         return ""
     try:
         return candidate.read_text(encoding="utf-8").strip()
     except OSError:
         return ""
+
+
+def _prompt_label(name: str) -> str:
+    """技能目录使用文件夹名展示，普通文件使用去掉后缀的文件名。"""
+    path = Path(name)
+    if path.name.lower() == "skill.md" and path.parent.name:
+        return path.parent.name
+    return path.stem or path.name
 
 
 def build_system_prompt(
@@ -53,11 +65,11 @@ def build_system_prompt(
     for name in settings.instruction_files:
         text = _safe_text(instructions_dir, name)
         if text:
-            parts.append(f"## 指令：{Path(name).stem}\n\n{text}")
+            parts.append(f"## 指令：{_prompt_label(name)}\n\n{text}")
     for name in settings.skill_files:
         text = _safe_text(skills_dir, name)
         if text:
-            parts.append(f"## 技能：{Path(name).stem}\n\n{text}")
+            parts.append(f"## 技能：{_prompt_label(name)}\n\n{text}")
     # 工具可用性是运行时事实，放在最后，避免被指令或技能文件覆盖。
     if tools_available is False:
         parts.append(_NO_TOOLS_NOTICE)

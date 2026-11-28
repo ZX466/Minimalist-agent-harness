@@ -85,7 +85,7 @@ class AgentWorker(QThread):
         tools: list[dict[str, Any]],
         executor: ToolExecutor,
         *,
-        max_steps: int = 8,
+        max_steps: int = 50,
         temperature: float = 0.7,
         max_tokens: int = 0,
         require_approval: bool = False,
